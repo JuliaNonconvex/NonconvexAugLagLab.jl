@@ -16,8 +16,9 @@
 module NonconvexAugLagLabSDPExt
 
 using NonconvexAugLagLab
-using NonconvexCore: VecModel
-import NonconvexAugLagLab: _sd_violation, _sd_terms, _sd_multiplier_update!, _sd_init
+using NonconvexCore: VecModel, value_gradient
+import NonconvexAugLagLab:
+    _sd_violation, _sd_terms, _sd_multiplier_update!, _sd_init, _sd_kkt
 using NonconvexSemidefinite: NonconvexSemidefinite
 using NonconvexSemidefinite: project_psd, psd_infeasibility
 using NonconvexSemidefinite: NonconvexSemidefinite, ChainRulesCore
@@ -97,6 +98,41 @@ function NonconvexAugLagLab._sd_multiplier_update!(
         end
     end
     return Y
+end
+
+# Cone KKT residuals of the relaxed semidefinite constraints: primal
+# infeasibility `psd_infeasibility(B)`, the relative projection residual
+# ‖Y − Π(Y − ρP)‖/max(‖Y‖, 1) of the multiplier fixed point, the
+# complementarity |⟨Z, P(x)⟩| with the effective dual Z = Π(Y − ρP), and
+# the stationarity gradient contribution −∇⟨Z, P(x)⟩ in original units
+# (∇f − DP(x)·Z = 0 for P(x) ⪰ 0; Z held fixed — the effective-dual
+# convention; one reverse pass per block).
+function NonconvexAugLagLab._sd_kkt(model::VecModel, sd_rel, x, Y, ρ)
+    fns = model.sd_constraints.fs
+    feas = 0.0
+    proj_resid = 0.0
+    comp = 0.0
+    gstat = zeros(length(x))
+    k = 1
+    for i in sd_rel
+        blocks = _sd_blocks(fns[i], x)
+        for (j, B) in enumerate(blocks)
+            feas = max(feas, psd_infeasibility(B))
+            Z = project_psd(Y[k] - ρ * B)
+            proj_resid = max(proj_resid, norm(Y[k] .- Z) / max(norm(Y[k]), 1.0))
+            comp = max(comp, abs(dot(Z, B)))
+            gj = value_gradient(z -> begin
+                bs = _sd_blocks(fns[i], z)
+                dot(Z, bs[j])
+            end, x)[2]
+            # stationarity of the cone Lagrangian is ∇f − DP(x)·Z = 0
+            # (P(x) ⪰ 0 with multiplier Z ⪰ 0), so the contribution enters
+            # the residual sum with a minus sign
+            gj === nothing || (gstat .-= gj)
+            k += 1
+        end
+    end
+    return feas, proj_resid, comp, gstat
 end
 
 end

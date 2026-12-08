@@ -31,11 +31,12 @@ enter the augmented Lagrangian objective; relaxed equalities always use the
 quadratic term.
 
 ```julia
-# Classical quadratic ALM: λᵀmax(g,0) + (ρ/2)‖max(g,0)‖²
+# Classical quadratic ALM: the PHR kernel (‖max(0, λ+ρg)‖² − ‖λ‖²)/(2ρ),
+# whose gradient IS the projected multiplier estimate max(0, λ+ρg)
 options = AugLagOptions(penalty = :quadratic)
 
 # PBM (Ben-Tal & Zibulevsky): shifted logarithmic barrier on the feasible
-# side, quadratic fallback on the infeasible side
+# side, PHR fallback on the infeasible side (C¹ at g = 0)
 options = AugLagOptions(penalty = :pbm)
 
 # Mixed: PBM for inequalities, quadratic for equalities

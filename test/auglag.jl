@@ -1098,8 +1098,7 @@ end
         v = f(z)
         cv = c(z)
         v += dot([0.3], cv) + 5.0 * dot(cv, cv)
-        gv = max.(g(z), 0.0)
-        v + dot([0.2, 0.1], gv) + 5.0 * dot(gv, gv)
+        v + NAL._phr_value(g(z), [0.2, 0.1], 10.0)
     end
     for x in ([0.4, 0.3], [0.6, 0.6], [0.1, -0.2])
         va, ga = NonconvexCore.value_gradient(a, x)
@@ -1134,14 +1133,21 @@ end
         options=AugLagOptions(; max_iter=200, stop_kkt=true, kkt_tol=1e-4),
     )
     @test norm(r.minimizer - [0.5, 0.5]) < 1e-4
+    @test r.status == :kkt_converged
+    # feasibility-only mode reports the completion status instead
+    r_f = optimize(
+        m, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(; max_iter=200, stop_kkt=false)
+    )
+    @test norm(r_f.minimizer - [0.5, 0.5]) < 1e-4
+    @test r_f.status == :feasibility_completed
     @test_throws ArgumentError AugLagOptions(kkt_tol=0.0)
 end
 
 @testitem "AugLagAlg: objective recovery and infeasibility detection" begin
     using NonconvexAugLagLab, Test
     const NAL = NonconvexAugLagLab
-    # recovery identity: f = L - penalty terms (the satisfied inequality
-    # row contributes nothing)
+    # recovery identity: f = L - PHR terms (the satisfied inequality row
+    # contributes only its kernel constant)
     eqvals = [[0.3]]
     ineqvals = [[-0.2], [0.4]]
     y = [[1.0]]
@@ -1150,15 +1156,26 @@ end
     f = NAL._recover_objective(mt, eqvals, ineqvals, y, λ, [2.0], [1.0, 1.0], 10.0, 1.0)
     ref =
         mt - (dot(y[1], eqvals[1]) + 20 / 2 * dot(eqvals[1], eqvals[1])) -
-        (dot(λ[2], [0.4]) + 10 / 2 * 0.4^2)
+        NAL._phr_value(ineqvals[2], λ[2], 10.0)
     @test f ≈ ref
-    # end-to-end: an infeasible problem is detected via the dual certificate
+    # PHR-region case: a strictly feasible inequality with a positive
+    # multiplier has a nonzero kernel value (the classical form would read
+    # zero there); the kernel drops below zero while λ + r g > 0 holds
+    ineqvals2 = [[-0.05], [0.4]]
+    λ2 = [[2.0], [2.0]]
+    f2 = NAL._recover_objective(mt, eqvals, ineqvals2, y, λ2, [2.0], [1.0, 1.0], 10.0, 1.0)
+    ref2 = ref - NAL._phr_value([-0.05], [2.0], 10.0) + NAL._phr_value([-0.2], [0.0], 10.0)
+    @test f2 ≈ ref2
+    @test NAL._phr_value([-0.05], [2.0], 10.0) ≈ -0.0875
+    # end-to-end: an infeasible problem is detected as an infeasible
+    # STATIONARY point of the violation measure (a first-order test, not a
+    # feasibility certificate)
     m = Model(x -> sum(x .^ 2))
     addvar!(m, [-5.0, -5.0], [5.0, 5.0])
     add_eq_constraint!(m, x -> x[1] - 0.0)
     add_eq_constraint!(m, x -> x[1] - 1.0)
     r = optimize(m, AugLagAlg(), [0.5, 0.0]; options=AugLagOptions(; max_iter=200))
-    @test r.status == :infeasible
+    @test r.status == :infeasible_stationary
     # the backward-compatible 4-arg result constructor keeps working
     @test AugLagResult([0.0], 0.0, nothing, nothing).status == :unknown
 end
@@ -1249,4 +1266,315 @@ end
         @test norm(r1.minimizer - [0.5, 0.5]) < 1e-4
         @test norm(r2.minimizer - [0.5, 0.5]) < 1e-4
     end
+end
+
+@testitem "AugLagAlg: PHR kernel identities" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # value identity and derivative consistency on both sides of g = 0 and
+    # of the switching surface g = -λ/r
+    for (λ, r) in ((2.0, 10.0), (0.0, 10.0), (5.0, 1.0))
+        for g in (-2.0, -λ / r, -λ / r / 2, 0.0, 0.5, 3.0)
+            gv = [g]
+            μ = NAL._phr_multiplier(gv, [λ], r)[1]
+            @test μ ≈ max(λ + r * g, 0.0)
+            @test NAL._phr_value(gv, [λ], r) ≈
+                (sum(abs2, max.(λ .+ r .* gv, 0.0)) - sum(abs2, λ)) / (2r)
+            @test NAL._phr_active(gv, [λ], r)[1] == (λ + r * g > 0)
+        end
+    end
+    # C¹ continuity of the kernel across the switching surface
+    r = 10.0
+    λ = 2.0
+    h = 1e-6
+    gs = -λ / r
+    vp = NAL._phr_value([gs + h], [λ], r)
+    vm = NAL._phr_value([gs - h], [λ], r)
+    @test abs(vp - vm) / h < 1e-3 # derivative vanishes at the switch
+    # the subproblem gradient matches the multiplier update map: build the
+    # 1-inequality AL objective and compare its AD gradient with
+    # max(0, λ + r·g)·∇g on both sides of the switch
+    m = Model(x -> x[1]^2 + x[2]^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_ineq_constraint!(m, x -> x[1] + x[2] - 0.5)
+    vm_, _, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
+    sel = RelaxConstraintSelection(eq=false, sd=false)
+    y, λ_ = NAL._init_multipliers(vm_, sel)
+    λ_[1] .= 1.5
+    for x in ([0.8, 0.8], [-0.3, -0.3])  # violated / PHR-active feasible
+        al = NAL._auglag_objective(vm_, sel, nothing, 10.0, y, λ_, z -> 0.0, :quadratic)
+        _, ga = NonconvexCore.value_gradient(al, x)
+        gr = zeros(2)
+        _, gJ = NonconvexCore.value_gradient(
+            z -> dot(
+                NAL._vecval(vm_.ineq_constraints.fs[1](z)),
+                NAL._phr_multiplier(
+                    NAL._vecval(vm_.ineq_constraints.fs[1](x)), λ_[1], 10.0
+                ),
+            ),
+            x,
+        )
+        gr .+= gJ
+        gr .+= 2 .* x
+        @test ga ≈ gr atol = 1e-8
+    end
+end
+
+@testitem "AugLagAlg: explicit termination statuses" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    # unconstrained: KKT success at the stationary point
+    mu = Model(x -> sum(x .^ 2))
+    addvar!(mu, [-5.0, -5.0], [5.0, 5.0])
+    ru = optimize(mu, AugLagAlg(), [1.0, 1.0]; options=AugLagOptions(max_iter=100))
+    @test ru.status == :kkt_converged
+    @test norm(ru.minimizer) < 1e-5
+    # iteration limit: a too-tight budget ends with :iteration_limit
+    mc = Model(x -> (x[1] - 1)^2 + (x[2] - 1)^2)
+    addvar!(mc, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(mc, x -> x[1] + x[2] - 1)
+    rl = optimize(
+        mc, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(max_iter=1, stop_kkt=false)
+    )
+    @test rl.status == :iteration_limit
+    # user stop through the callback
+    rs = optimize(
+        mc,
+        AugLagAlg(),
+        [0.0, 0.0];
+        options=AugLagOptions(max_iter=200, on_iteration=(iter, x, f, v) -> iter >= 2),
+    )
+    @test rs.status == :user_stopped
+    # max_time budget
+    rt = optimize(
+        mc, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(max_iter=1000, max_time=0.5)
+    )
+    @test rt.status in (:max_time, :kkt_converged, :iteration_limit)
+    # a NaN-returning subsolver cannot produce a success status: every
+    # trial is discarded, so the final iteration is an inner failure
+    struct LocalNaNAlg <: NonconvexCore.AbstractOptimizer end
+    struct LocalNaNResult{X} <: NonconvexCore.AbstractResult
+        minimizer::X
+        minimum::Float64
+    end
+    NonconvexCore.solver_capabilities(::LocalNaNAlg) =
+        ConstraintCapabilities(; box=true, continuous=true, infinite_bounds=true)
+    struct LocalNaNWS{M,X} <: Workspace
+        model::M
+        x0::X
+    end
+    function Workspace(model::NonconvexCore.VecModel, ::LocalNaNAlg, x0; kwargs...)
+        return LocalNaNWS(model, copy(x0))
+    end
+    NonconvexCore.optimize!(ws::LocalNaNWS) = LocalNaNResult(fill(NaN, length(ws.x0)), NaN)
+    rn = optimize(
+        mc,
+        AugLagAlg(LocalNaNAlg()),
+        [0.0, 0.0];
+        options=AugLagOptions(max_iter=3, filter=false, stop_kkt=false),
+    )
+    @test rn.status == :inner_failure
+    @test all(isfinite, rn.minimizer)
+end
+
+@testitem "AugLagAlg: objective/violation filter acceptance logic" begin
+    using NonconvexAugLagLab, Test
+    const NAL = NonconvexAugLagLab
+    # sign-safety: negative objectives and large offsets must not reverse
+    # the acceptance logic (additive objective margins, multiplicative on
+    # the nonnegative violation)
+    @test NAL._filter_accepts(-1.6, 0.5, [-1.5], [0.5])   # enough f decrease
+    @test !NAL._filter_accepts(-1.0, 0.5, [-1.5], [0.5])  # margins demand more
+    @test !NAL._filter_accepts(-0.9, 0.6, [-1.5], [0.5])  # both worse: rejected
+    @test NAL._filter_accepts(-1.0, 0.4, [-1.5], [0.5])   # lower violation accepted
+    @test NAL._filter_accepts(-1e6 - 1.0, 0.5, [-1e6], [0.5])
+    @test !NAL._filter_accepts(-1e6 + 1.0, 0.6, [-1e6], [0.5])
+    # empty filter accepts everything
+    @test NAL._filter_accepts(1.0, 1.0, Float64[], Float64[])
+    # violations are nonnegative: the multiplicative margin is sign-safe
+    @test NAL._filter_accepts(2.0, 0.0, [3.0], [0.0])
+end
+
+@testitem "AugLagAlg: transactional filter rejection" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+
+    # A deliberately lazy subsolver that always returns the same step,
+    # mimicking one that never makes progress.
+    struct SameStepAlg <: NonconvexCore.AbstractOptimizer end
+    struct SameStepResult{X} <: NonconvexCore.AbstractResult
+        minimizer::X
+        minimum::Float64
+    end
+    NonconvexCore.solver_capabilities(::SameStepAlg) =
+        ConstraintCapabilities(; box=true, continuous=true, infinite_bounds=true)
+    struct SameStepWorkspace{M,X} <: Workspace
+        model::M
+        x0::X
+    end
+    function Workspace(model::NonconvexCore.VecModel, ::SameStepAlg, x0; kwargs...)
+        return SameStepWorkspace(model, copy(x0))
+    end
+    function NonconvexCore.optimize!(ws::SameStepWorkspace)
+        xnew = ws.x0 .- 0.5 .* ones(length(ws.x0))
+        return SameStepResult(xnew, ws.model.objective(xnew))
+    end
+
+    # The subsolver step increases BOTH the objective and the violation:
+    # the filter must discard the trial (transactional acceptance), so the
+    # iterate does not drift away.
+    m = Model(x -> x[1]^2 + x[2]^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    r = optimize(
+        m,
+        AugLagAlg(SameStepAlg()),
+        [0.0, 0.0];
+        options=AugLagOptions(max_iter=5, filter=true, stop_kkt=false),
+    )
+    # without the filter the same step is committed every iteration and the
+    # iterate drifts to [-2.5, -2.5]
+    r_off = optimize(
+        m,
+        AugLagAlg(SameStepAlg()),
+        [0.0, 0.0];
+        options=AugLagOptions(max_iter=5, filter=false, stop_kkt=false),
+    )
+    @test norm(r_off.minimizer, Inf) > 1.0
+    @test norm(r.minimizer, Inf) < norm(r_off.minimizer, Inf) / 2
+    @test r.status in (:iteration_limit, :inner_failure)
+end
+
+@testitem "AugLagAlg: residual checker and scaling invariance" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # exact KKT point: min x₁² + (x₂-2)² s.t. x₁ + x₂ = 1, x₁ - 0.5 ≤ 0,
+    # box [0, 5]² — the solution is (0.5, 0.5) with multipliers μ_eq = -1,
+    # μ_ineq = -3, active box bound x₁ = 0.5 not binding... use a problem
+    # whose KKT point is interior: min Σxᵢ² s.t. x₁+x₂=1, x₁-0.9 ≤ 0
+    # solution (0.5, 0.5), μ_eq = -1, μ_ineq = 0 (inactive).
+    m = Model(x -> sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    add_ineq_constraint!(m, x -> [x[1] - 0.9], [0.0])
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
+    sel = RelaxConstraintSelection(sd=false)
+    eq_rel, ineq_rel, sd_rel, sub0 = NAL._subproblem(vm, sel, nothing)
+    xstar = [0.5, 0.5]
+    # multipliers in scaled units: scaling = true → scales per group
+    scales = [1.0, 1.0]  # gradient norms of x1+x2 and x1 are ≥ 1 → capped at... use raw check below
+    # check the residual evaluator at the KKT point with the exact
+    # multipliers (no scaling: pass unit scales, fscale = 1; the equality
+    # multiplier is -1: ∇f + μ·[1,1] = 0 at (0.5, 0.5))
+    kkt = NAL._kkt_residuals(
+        vm,
+        eq_rel,
+        ineq_rel,
+        sd_rel,
+        sub0.eq_constraints,
+        sub0.ineq_constraints,
+        Int[],
+        [vm.eq_constraints.fs[1]],
+        [vm.ineq_constraints.fs[1]],
+        xstar,
+        [[-1.0]],
+        [[0.0]],
+        nothing,
+        [1.0, 1.0],
+        1.0,
+        [1.0],
+        [1.0],
+        1.0,
+        1e3;
+        kept_penalty=true,
+    )
+    @test kkt.feas_scaled < 1e-10
+    @test kkt.feas_raw < 1e-10
+    @test kkt.stat_scaled < 1e-8
+    @test kkt.stat_raw < 1e-8
+    @test kkt.comp_scaled < 1e-10
+    @test kkt.comp_raw < 1e-10
+    @test kkt.hard_feas_raw == 0.0
+    @test kkt.stat_complete
+    # a non-stationary point has a nonzero stationarity residual
+    kkt2 = NAL._kkt_residuals(
+        vm,
+        eq_rel,
+        ineq_rel,
+        sd_rel,
+        sub0.eq_constraints,
+        sub0.ineq_constraints,
+        Int[],
+        [vm.eq_constraints.fs[1]],
+        [vm.ineq_constraints.fs[1]],
+        [1.0, 0.0],
+        [[-1.0]],
+        [[0.0]],
+        nothing,
+        [1.0, 1.0],
+        1.0,
+        [1.0],
+        [1.0],
+        1.0,
+        1e3;
+        kept_penalty=true,
+    )
+    @test kkt2.stat_raw > 1e-2
+    # original-unit residuals scale with the problem, scaled ones do not:
+    # rescale the objective by 100 and the equality by 1000
+    m2 = Model(x -> 100 * sum(x .^ 2))
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m2, x -> 1000 * (x[1] + x[2] - 1))
+    add_ineq_constraint!(m2, x -> [x[1] - 0.9], [0.0])
+    vm2, _, _ = NonconvexCore.tovecmodel(m2, [0.0, 0.0])
+    kkts = NAL._kkt_residuals(
+        vm2,
+        eq_rel,
+        ineq_rel,
+        sd_rel,
+        sub0.eq_constraints,
+        sub0.ineq_constraints,
+        Int[],
+        [z -> NAL._vecval(vm2.eq_constraints.fs[1](z)) ./ 1000.0],
+        [vm2.ineq_constraints.fs[1]],
+        xstar,
+        [[-1.0]],
+        [[0.0]],
+        nothing,
+        [1000.0, 1.0],
+        100.0,
+        [1.0],
+        [1.0],
+        1.0,
+        1e3;
+        kept_penalty=true,
+    )
+    # μ_orig = fscale · μ̃ / s = 100 · (-1) / 1000 = -0.1 (the true multiplier
+    # of the rescaled problem: 200x + μ·[1000, 1000] = 0 at x = (0.5, 0.5))
+    @test kkts.stat_raw < 1e-6
+    @test kkts.feas_scaled < 1e-10
+    @test kkts.feas_raw < 1e-6
+end
+
+@testitem "AugLagAlg: negative objective offsets do not break acceptance" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    for off in (0.0, -1e3, -1e6)
+        m = Model(x -> off + (x[1] - 1.0)^2 + (x[2] - 2.0)^2)
+        addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+        add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+        r = optimize(m, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(max_iter=200))
+        @test norm(r.minimizer - [0.0, 1.0]) < 1e-3
+        @test r.status == :kkt_converged
+    end
+end
+
+@testitem "AugLagAlg: redundant equalities are handled gracefully" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    m = Model(x -> (x[1] - 1.0)^2 + (x[2] - 2.0)^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    add_eq_constraint!(m, x -> 2 * x[1] + 2 * x[2] - 2)  # 2× the first
+    r = optimize(m, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(max_iter=300))
+    # feasible manifold: x₁ + x₂ = 1; the least-squares initialization and
+    # the rank-deficient Jacobian must not produce NaN multipliers
+    @test all(isfinite, r.minimizer)
+    @test abs(sum(r.minimizer) - 1) < 1e-4
 end

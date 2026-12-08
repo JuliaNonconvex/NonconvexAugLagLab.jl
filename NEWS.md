@@ -1,5 +1,69 @@
 # NEWS
 
+## Unreleased
+
+- **Consistent PHR inequality kernel (correctness)**: the classical
+  `λᵀg⁺ + ρ/2‖g⁺‖²` inequality term is replaced everywhere (objective,
+  gradient, analytical-gradient, Gauss-Newton/exact-Hessian, elastic,
+  split-secant and objective-recovery paths) by the shifted
+  Powell–Hestenes–Rockafellar kernel `(‖max(0, λ+ρg)‖² − ‖λ‖²)/(2ρ)`,
+  whose derivative *is* the projected multiplier update
+  `max(0, λ+ρg)`. The previous objective had zero derivative on the
+  strictly feasible side (kinking at `g = 0` when `λ > 0`), so the smooth
+  inner solve did not match the stated multiplier update; activity is now
+  `λ+ρg > 0`, not merely `g > 0`. The PBM modes use the PHR kernel on the
+  infeasible side, joining the barrier C¹ at `g = 0`.
+
+- **Complete KKT termination (new default)**: `stop_kkt = true` is now the
+  default success criterion. Once the violation passes `ctol`, a shared
+  residual evaluator checks the full primal-dual residuals of the
+  *original* model — box-projected stationarity with the effective
+  multiplier estimates, scalar and cone complementarity, the PSD
+  projection residual and kept-hard feasibility — against `kkt_tol`.
+  `:kkt_converged` is only claimed for the classical quadratic kernel with
+  every constraint relaxed; the PBM/logdet kernels, kept-hard constraints
+  and the elastic mode stop at feasibility and report
+  `:feasibility_completed` with the residual snapshot instead. The
+  residuals (scaled and original units) are stored on the workspace state.
+
+- **Explicit termination statuses (breaking)**: `AugLagResult.status` now
+  reports the termination reason: `:kkt_converged`,
+  `:feasibility_completed`, `:iteration_limit`, `:max_time`,
+  `:infeasible_stationary`, `:inner_failure`, `:user_stopped`,
+  `:numerical_error`. The old `:infeasible` verdict is renamed
+  `:infeasible_stationary`: the penalty-gradient test is only first-order
+  stationarity of the violation measure (it can hold at local maxima or
+  saddles, e.g. `x²−1` at `x = 0`) and is not a feasibility certificate
+  for nonconvex constraints.
+
+- **Transactional objective/violation filter (correctness)**: the outer
+  filter now stores state-independent `(f/fscale, ‖violation‖∞)` pairs
+  with additive objective margins (negative objectives and large offsets
+  can no longer reverse the acceptance logic) and multiplicative violation
+  margins. Acceptance is transactional — a rejected or blown-up trial is
+  discarded outright, the current point is blocked in the filter and the
+  penalty escalates from there; a step whose objective does not decrease
+  enough blocks its departure point (Ipopt-style filter augmentation). The
+  watchdog reference is now the scaled objective with an additive,
+  scale-aware slack.
+
+- **Anderson residual on the projected map**: the inequality Anderson
+  history records the projected-map residual `max(0, λ+θρw·g) − λ` instead
+  of the unprojected increment, so the old multiplier is reconstructed
+  exactly when the projection is active.
+
+- **Restoration-point consistency**: when a restoration point is reported,
+  the equality multipliers are re-estimated there and the final residual
+  snapshot is recomputed at the reported point, so results never combine
+  incompatible primal-dual states. The PSD multipliers `Y` are saved in the
+  workspace state and warm-continued when the block structure matches.
+
+- **PSD cone residuals**: the projected-ALM extension now reports cone
+  primal infeasibility, the relative multiplier projection residual
+  `‖Y − Π(Y−ρP)‖/max(‖Y‖,1)`, the complementarity `|⟨Z, P(x)⟩|` and the
+  stationarity contribution `−DP(x)·Z` with the effective dual
+  `Z = Π(Y−ρP)`.
+
 ## 0.5.1
 
 - Docs: the logo now appears only in the sidebar, not in the page body.

@@ -20,9 +20,18 @@ Rockafellar's interpretation: the ALM is the **proximal point method on the
 dual function**, which is why it converges under far weaker assumptions
 than the pure penalty method — the penalty $\rho$ no longer needs to tend
 to infinity, and a constant, large-enough $\rho$ suffices for local
-convergence. Inequality constraints enter through the max-form
-$g(x) \le 0 \leadsto \lambda^\top \max(g,0) + \frac{\rho}{2}\lVert\max(g,0)\rVert^2$
-with the update $\lambda^{k+1} = \max(0, \lambda^k + \rho_k g(x^{k+1}))$.
+convergence. Inequality constraints enter through the shifted
+Powell–Hestenes–Rockafellar (PHR) form
+$\psi(g;\lambda,\rho) = \frac{\lVert\max(0, \lambda + \rho g)\rVert^2 - \lVert\lambda\rVert^2}{2\rho}$
+with the update $\lambda^{k+1} = \max(0, \lambda^k + \rho_k g(x^{k+1}))$:
+the term's gradient with respect to $g$ *is* the projected multiplier
+estimate $\max(0, \lambda + \rho g)$, so the subproblem the inner solver
+minimizes and the multiplier update that follows it are mutually
+consistent. The kernel is $C^1$ and its activity set is
+$\lbrace \lambda + \rho g > 0 \rbrace$ — an inequality can be kernel-active
+while strictly feasible ($g \le 0$), unlike the classical
+$\lambda^\top g^+ + \tfrac{\rho}{2}\lVert g^+\rVert^2$ whose derivative is
+zero on the strictly feasible side and kinks at $g = 0$ when $\lambda > 0$.
 
 ## The practical ALM of Birgin–Martínez
 
@@ -44,7 +53,17 @@ with the update $\lambda^{k+1} = \max(0, \lambda^k + \rho_k g(x^{k+1}))$.
   multiplier update is small and feasibility improved, the penalty is
   allowed to *decrease*, keeping the subproblems tractable.
 - **Infeasibility detection.** If the penalty reaches its cap while the
-  violation stagnates, the algorithm stops rather than looping forever.
+  violation stagnates at a bound-projected stationary point of the
+  violation measure, the algorithm stops and reports
+  `:infeasible_stationary` — for nonconvex constraints this is only
+  first-order stationarity of the violation (it can hold at a local
+  maximum or saddle of the violation, e.g. $c(x) = x^2 - 1$ at $x = 0$),
+  *not* a feasibility certificate.
+- **Complete KKT stopping** (`stop_kkt = true`, the default): once the
+  violation passes `ctol`, the full primal-dual residuals of the original
+  model — projected stationarity with the effective multiplier estimates,
+  scalar and cone complementarity, and kept-hard feasibility — must also
+  pass `kkt_tol`; the residuals are reported in scaled and original units.
 - **Least-squares warm start** (`lsq_multipliers`): the first multipliers
   solve $\min_\lambda \lVert \nabla f(x^0) + J(x^0)^\top \lambda \rVert^2$,
   a far better estimate than zero for equality-constrained problems.
@@ -97,14 +116,21 @@ well-behaved groups' subproblems well-conditioned while the offender is
 penalized harder — the per-group generalization of the Birgin–Martínez
 feasibility-driven update.
 
-### Fletcher–Leyffer filter
+### Objective/violation filter
 
-The outer loop is globalized by a **filter**, not a merit function: a
-candidate step is rejected only if a previous iterate dominates it in
-*both* the AL merit and the constraint violation. This avoids the classic
-failure where a single scalar merit value misweights feasibility against
-optimality and rejects perfectly good steps (Fletcher–Leyffer 2002). The
-filter is reset when the penalty changes scale.
+The outer loop is globalized by an objective/violation **filter**, not a
+merit function: a candidate step is accepted unless a previous iterate
+dominates it in *both* the scaled objective and the scaled violation —
+with additive objective margins (so negative objectives and large offsets
+cannot reverse the logic) and multiplicative margins on the nonnegative
+violation. Acceptance is transactional: a rejected trial is discarded
+outright, the current point is blocked in the filter and the penalty
+escalates from there; a step whose objective does not decrease enough
+blocks its departure point (Ipopt-style filter augmentation). This avoids
+the classic failure where a single scalar merit value misweights
+feasibility against optimality and rejects perfectly good steps
+(Fletcher–Leyffer 2002). The filter stores state-independent pairs, so no
+reset is needed when the penalty changes scale.
 
 ### Anderson acceleration on the multiplier map (depth 2)
 
@@ -206,7 +232,9 @@ The classical quadratic mode (`penalty = :quadratic`) remains the default;
 the PBM/mixed modes are options for their barrier-type niche. In [`AugLagAlg`](@ref) the PBM term applies on the
 feasible side while the infeasible side falls back to the classical
 quadratic term — the standard globalization of the barrier domain
-(`penalty = :pbm`, or `:mixed` for quadratic semidefinite terms).
+(`penalty = :pbm`, or `:mixed` for quadratic semidefinite terms); the
+infeasible side falls back to the PHR kernel, and both sides join $C^1$
+at $g = 0$.
 
 ## Projected ALM for semidefinite constraints
 
