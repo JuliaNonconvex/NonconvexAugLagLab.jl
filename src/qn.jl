@@ -169,19 +169,17 @@ function update!(H::CompositeHessianApprox, s, y)
     # the remainder (the terms are those of the iterate the step started
     # from, which is the right linearization point)
     ty = _acquire_scratch!(H.scratch)
-    yr = _acquire_scratch!(H.scratch)
     try
         resize!(ty, length(y))
         fill!(ty, 0.0)
         for t in H.terms[]
             apply_term!(ty, t, s)
         end
-        resize!(yr, length(y))
-        @. yr = y - ty
-        update!(H.qn, s, yr)
+        # pass a fresh vector: the extension API for update!(qn, s, y) does
+        # not require custom curvature models to copy their input
+        update!(H.qn, s, y .- ty)
     finally
         _release_scratch!(H.scratch, ty)
-        _release_scratch!(H.scratch, yr)
     end
     return H
 end
@@ -368,11 +366,9 @@ mutable struct LBFGSApprox{P<:AbstractPreconditioner} <: AbstractHessianApprox
     cache_h0::Vector{Float64}
     cache_B0S::Vector{Vector{Float64}}
     cache_lu::Any
-    # reusable workspaces for solve!/apply! (no allocations in CG loops)
-    buf_q::Vector{Float64}
-    buf_B0v::Vector{Float64}
-    buf_rhs::Vector{Float64}
-    buf_w::Vector{Float64}
+    # pooled workspaces for solve!/apply! (reentrant and allocation-free
+    # after warm-up)
+    buf_pool::Vector{Vector{Float64}}
 end
 function LBFGSApprox(memory::Int=10; H0=IdentityPreconditioner())
     return LBFGSApprox(
@@ -386,10 +382,7 @@ function LBFGSApprox(memory::Int=10; H0=IdentityPreconditioner())
         Float64[],
         Vector{Vector{Float64}}(),
         nothing,
-        Float64[],
-        Float64[],
-        Float64[],
-        Float64[],
+        Vector{Float64}[],
     )
 end
 
@@ -410,17 +403,21 @@ end
 function solve!(d, H::LBFGSApprox, g)
     m = length(H.s)
     resize!(H.α, m)
-    q = H.buf_q
-    resize!(q, length(g))
-    q .= g
-    for i in m:-1:1
-        H.α[i] = H.ρ[i] * dot(H.s[i], q)
-        q .-= H.α[i] .* H.y[i]
-    end
-    solve!(d, H.H0, q)
-    for i in 1:m
-        β = H.ρ[i] * dot(H.y[i], d)
-        d .+= (H.α[i] - β) .* H.s[i]
+    q = _acquire_scratch!(H.buf_pool)
+    try
+        resize!(q, length(g))
+        q .= g
+        for i in m:-1:1
+            H.α[i] = H.ρ[i] * dot(H.s[i], q)
+            q .-= H.α[i] .* H.y[i]
+        end
+        solve!(d, H.H0, q)
+        for i in 1:m
+            β = H.ρ[i] * dot(H.y[i], d)
+            d .+= (H.α[i] - β) .* H.s[i]
+        end
+    finally
+        _release_scratch!(H.buf_pool, q)
     end
     return d
 end
@@ -434,41 +431,48 @@ end
 function apply!(Bv, H::LBFGSApprox, v)
     m = length(H.s)
     m == 0 && return apply!(Bv, H.H0, v)
-    B0v = H.buf_B0v
-    resize!(B0v, length(v))
-    apply!(B0v, H.H0, v)
-    # the compact representation (B0S, M and its factorization) depends only
-    # on the secant history and the base operator: build it once per history
-    h0_d = _precond_diag(H.H0)
-    if H.cache_m != m || H.cache_h0 != h0_d
-        B0S = [apply!(similar(v, Float64), H.H0, s) for s in H.s]
-        M = Matrix{Float64}(undef, 2m, 2m)
-        for j in 1:m, i in 1:m
-            M[i, j] = dot(H.s[i], B0S[j])
-            M[i, m + j] = i > j ? dot(H.s[i], H.y[j]) : 0.0
-            M[m + i, j] = j > i ? dot(H.s[j], H.y[i]) : 0.0
-            M[m + i, m + j] = i == j ? -dot(H.s[i], H.y[i]) : 0.0
+    B0v = _acquire_scratch!(H.buf_pool)
+    rhs = _acquire_scratch!(H.buf_pool)
+    w = _acquire_scratch!(H.buf_pool)
+    try
+        resize!(B0v, length(v))
+        apply!(B0v, H.H0, v)
+        # the compact representation (B0S, M and its factorization) depends
+        # only on the secant history and the base operator: build it once per
+        # history
+        h0_d = _precond_diag(H.H0)
+        if H.cache_m != m || H.cache_h0 != h0_d
+            B0S = [apply!(similar(v, Float64), H.H0, s) for s in H.s]
+            M = Matrix{Float64}(undef, 2m, 2m)
+            for j in 1:m, i in 1:m
+                M[i, j] = dot(H.s[i], B0S[j])
+                M[i, m + j] = i > j ? dot(H.s[i], H.y[j]) : 0.0
+                M[m + i, j] = j > i ? dot(H.s[j], H.y[i]) : 0.0
+                M[m + i, m + j] = i == j ? -dot(H.s[i], H.y[i]) : 0.0
+            end
+            H.cache_B0S = B0S
+            H.cache_lu = lu(M)
+            H.cache_m = m
+            H.cache_h0 = copy(h0_d)
         end
-        H.cache_B0S = B0S
-        H.cache_lu = lu(M)
-        H.cache_m = m
-        H.cache_h0 = copy(h0_d)
-    end
-    # rhs = [Sᵀ B0 v; Yᵀ v]
-    rhs = H.buf_rhs
-    resize!(rhs, 2m)
-    for i in 1:m
-        rhs[i] = dot(H.s[i], B0v)
-        rhs[m + i] = dot(H.y[i], v)
-    end
-    w = H.buf_w
-    resize!(w, 2m)
-    copyto!(w, rhs)
-    ldiv!(H.cache_lu, w)
-    Bv .= B0v
-    for i in 1:m
-        Bv .-= w[i] .* H.cache_B0S[i]
-        Bv .-= w[m + i] .* H.y[i]
+        # rhs = [Sᵀ B0 v; Yᵀ v]
+        resize!(rhs, 2m)
+        for i in 1:m
+            rhs[i] = dot(H.s[i], B0v)
+            rhs[m + i] = dot(H.y[i], v)
+        end
+        resize!(w, 2m)
+        copyto!(w, rhs)
+        ldiv!(H.cache_lu, w)
+        Bv .= B0v
+        for i in 1:m
+            Bv .-= w[i] .* H.cache_B0S[i]
+            Bv .-= w[m + i] .* H.y[i]
+        end
+    finally
+        _release_scratch!(H.buf_pool, B0v)
+        _release_scratch!(H.buf_pool, rhs)
+        _release_scratch!(H.buf_pool, w)
     end
     return Bv
 end
@@ -1225,6 +1229,10 @@ function optimize!(workspace::QuasiNewtonWorkspace)
                 x, g, Hv, Δ, cgtol, sC, lb, ub; max_cgiter=optimizer.cg_maxiter
             )
             d = _project(x, d, lb, ub)
+            if !(all(isfinite, d) && isfinite(norm(d)))
+                tron_status = :numerical_error
+                break
+            end
             if norm(d) < 1e-12
                 tron_status = :small_step
                 break
@@ -1243,9 +1251,16 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             # predicted reduction of the regularized model actually solved
             # (Hv includes the Levenberg τI term)
             pred = -(slope + dot(d, Hv(d)) / 2)
-            # a nonpositive or non-finite model decrease means the model
-            # offers no usable descent (stationary/degenerate model): exit
-            if !(isfinite(pred) && pred > 0)
+            if !isfinite(pred)
+                # non-finite model curvature: treat like a rejected step and
+                # shrink the region instead of letting NaN poison the update
+                Δ = max(Δ / 2, 1e-10)
+                τ = optimizer.levenberg ? min(τ * 2, 1e4) : 0.0
+                continue
+            end
+            # a nonpositive model decrease means the model offers no descent
+            # (stationary or degenerate model): exit instead of spinning
+            if pred <= 0
                 tron_status = :neg_pred
                 break
             end

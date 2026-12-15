@@ -209,6 +209,35 @@
     the logdet term; MMA option updates fall back cleanly when a custom
     `Tolerance` has a different concrete parameterization.
 
+- **Remaining review fixes**:
+  - Two-level staged PSD multipliers are committed only when the full
+    trial (alpha = 1) is accepted; backtracked trials no longer commit
+    multipliers computed at the full trial.
+  - `CompositeHessianApprox.update!` passes a fresh corrected secant pair
+    to arbitrary extension `update!` implementations (pooled buffers are
+    used only as internal outputs), and L-BFGS `solve!`/`apply!` workspaces
+    are pooled for reentrant/allocation-free use.
+  - TRON additionally guards non-finite trial directions and non-finite
+    predicted reductions, rejecting/shrinking those steps separately from
+    valid nonpositive-prediction exits.
+  - SQSDP dual recovery guards per-block gradients with an AD + finite-
+    difference fallback, caches small-block symmetric basis gradients so
+    line-search trials do not rerun reverse AD, and uses a merit
+    backtracking line search along the trial direction (with PSD
+    interiority).
+  - The accepted point's scaled constraint values are reused across the
+    multiplier update, Anderson residual, spectral penalty update and KKT
+    residual evaluation.
+  - PBM uses the C² Ben-Tal–Zibulevsky quadratic-log kernel with
+    `b = u²/r`: value and first/second derivatives match the PHR branch at
+    `g = 0` for active rows, the effective multiplier decays quadratically
+    on inactive rows without the `-ctol` pruning heuristic, and adaptive
+    PBM targets `min(1e-2, kkt_tol)`.
+  - `AugLagResult` and `SQSDPResult` now carry a `convstate`
+    (`ConvergenceState`) snapshot alongside `status` (backwards-compatible
+    constructors retained); restoration fallback reuses perturbation
+    buffers.
+
 ## 0.5.1
 
 - Docs: the logo now appears only in the sidebar, not in the page body.

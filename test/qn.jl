@@ -851,4 +851,19 @@ end
     @test isfinite(r.minimum)
     @test r.convstate !== nothing
     @test isfinite(r.convstate.kkt_residual)
+    # A curvature model producing NaN must not produce a NaN iterate/result
+    struct NaNCurvatureApprox <: AbstractHessianApprox end
+    NonconvexAugLagLab.init!(H::NaNCurvatureApprox, n, x0) = H
+    NonconvexAugLagLab.apply!(Hv, ::NaNCurvatureApprox, v) = fill!(Hv, NaN)
+    NonconvexAugLagLab.solve!(d, ::NaNCurvatureApprox, g) = fill!(d, NaN)
+    NonconvexAugLagLab.update!(::NaNCurvatureApprox, s, y) = nothing
+    m2 = Model(x -> sum(x .^ 2))
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    r2 = optimize(
+        m2,
+        QuasiNewtonAlg(NaNCurvatureApprox(); globalization=:tron, max_iter=5),
+        [1.0, 1.0],
+    )
+    @test all(isfinite, r2.minimizer)
+    @test isfinite(r2.minimum)
 end

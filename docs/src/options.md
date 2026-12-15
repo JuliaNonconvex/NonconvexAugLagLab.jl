@@ -39,9 +39,10 @@ quadratic term.
 # whose gradient IS the projected multiplier estimate max(0, λ+ρg)
 options = AugLagOptions(penalty = :quadratic)
 
-# PBM (Ben-Tal & Zibulevsky): logarithmic barrier on the feasible side
-# (-b log(1 - λg/b), derivative-matched to the multiplier update), PHR
-# on the infeasible side (C¹ at g = 0)
+# PBM (Ben-Tal & Zibulevsky): C² quadratic-log barrier on the feasible side
+# (φ = -(λ²/r) log(1 - r g/λ), derivative-matched to the multiplier update),
+# PHR quadratic on the infeasible side (matching value/first/second
+# derivatives for active multipliers at g = 0)
 options = AugLagOptions(penalty = :pbm)
 
 # Mixed: PBM for inequalities, quadratic for equalities

@@ -92,15 +92,19 @@ The result of an [`SQSDPAlg`](@ref) optimization: `minimizer`, `minimum`, the
 `:feasibility_completed` with `stop_kkt = false`, `:iteration_limit`,
 `:numerical_error`).
 """
-struct SQSDPResult{TM1,TM2,R,TR} <: AbstractResult
+struct SQSDPResult{TM1,TM2,R,TR,C} <: AbstractResult
     minimizer::TM1
     minimum::TM2
     results::R
     trajectory::TR
     status::Symbol
+    convstate::C
 end
 function SQSDPResult(minimizer, minimum, results, trajectory)
-    return SQSDPResult(minimizer, minimum, results, trajectory, :unknown)
+    return SQSDPResult(minimizer, minimum, results, trajectory, :unknown, nothing)
+end
+function SQSDPResult(minimizer, minimum, results, trajectory, status)
+    return SQSDPResult(minimizer, minimum, results, trajectory, status, nothing)
 end
 
 struct SQSDPAlg <: AbstractOptimizer end
@@ -239,19 +243,142 @@ function _sqsdp_dual_recovery!(
     end
     nb = length(Z)
     (size(J_e, 1) == 0 && size(J_i, 1) == 0 && nb == 0) && return false
+    # Evaluate one semidefinite block at a perturbed point inside a domain
+    # guard: a trial direction can leave a block's domain (e.g. a sqrt or
+    # inverse inside a nonlinear LMI). Returns nothing on failure/non-finite.
+    function _block_at(i, bi, z)
+        v = try
+            _sd_blocks_hook(sd_fs[i], z)[bi]
+        catch
+            return nothing
+        end
+        v === nothing && return nothing
+        M = try
+            Matrix(v)
+        catch
+            return nothing
+        end
+        all(isfinite, M) || return nothing
+        return M
+    end
+    # For small blocks precompute the gradients of the symmetric matrix-entry
+    # basis functions once at x: grad_Z is then a linear combination of these
+    # vectors, so backtracking line-search trials do not re-run reverse AD.
+    function _block_basis_grads(i, bi)
+        B0 = _block_at(i, bi, x)
+        B0 === nothing && return nothing
+        d = size(B0, 1)
+        d == size(B0, 2) || return nothing
+        nbasis = d * (d + 1) ÷ 2
+        nbasis <= 36 || return nothing
+        grads = Vector{Vector{Float64}}(undef, nbasis)
+        k = 0
+        for ii in 1:d
+            k += 1
+            gd = try
+                NonconvexCore.value_gradient(
+                    z -> begin
+                        M = Matrix(_sd_blocks_hook(sd_fs[i], z)[bi])
+                        M[ii, ii]
+                    end, x
+                )[2]
+            catch
+                nothing
+            end
+            (gd !== nothing && all(isfinite, gd)) || return nothing
+            grads[k] = gd
+            for jj in (ii + 1):d
+                k += 1
+                go = try
+                    NonconvexCore.value_gradient(
+                        z -> begin
+                            M = Matrix(_sd_blocks_hook(sd_fs[i], z)[bi])
+                            2 * M[ii, jj]
+                        end, x
+                    )[2]
+                catch
+                    nothing
+                end
+                (go !== nothing && all(isfinite, go)) || return nothing
+                grads[k] = go
+            end
+        end
+        return grads
+    end
+    basis_grads = Vector{Any}(undef, nb)
+    for b in 1:nb
+        i, bi = owners[b]
+        basis_grads[b] = _block_basis_grads(i, bi)
+    end
+    function _block_dot_val(Zb, i, bi, z)
+        M = _block_at(i, bi, z)
+        M === nothing && return nothing
+        return dot(Zb, M)
+    end
+    function _block_grad_fallback(Zb, i, bi)
+        ad = try
+            NonconvexCore.value_gradient(z -> begin
+                M = _block_at(i, bi, z)
+                M === nothing ? NaN : dot(Zb, M)
+            end, x)[2]
+        catch
+            nothing
+        end
+        if ad !== nothing && all(isfinite, ad)
+            return ad
+        end
+        f0 = _block_dot_val(Zb, i, bi, x)
+        (f0 === nothing || !isfinite(f0)) && return zeros(n)
+        h = 1e-6 * (1 + norm(x, Inf))
+        g = zeros(n)
+        zp = copy(x)
+        zm = copy(x)
+        for j in 1:n
+            zp .= x
+            zm .= x
+            zp[j] += h
+            zm[j] -= h
+            fp = _block_dot_val(Zb, i, bi, zp)
+            fm = _block_dot_val(Zb, i, bi, zm)
+            if fp !== nothing && fm !== nothing && isfinite(fp) && isfinite(fm)
+                g[j] = (fp - fm) / (2h)
+            end
+        end
+        return g
+    end
     function _sd_grad(Zlist)
         g = zeros(n)
         for b in 1:nb
             Zb = Zlist[b]
             any(!iszero, Zb) || continue
-            i, bi = owners[b]
-            gj = NonconvexCore.value_gradient(
-                z -> begin
-                    bs = _sd_blocks_hook(sd_fs[i], z)
-                    dot(Zb, bs[bi])
-                end, x
-            )[2]
-            gj === nothing || (g .+= gj)
+            bg = basis_grads[b]
+            if bg !== nothing
+                d = size(Zb, 1)
+                k = 1
+                @inbounds for ii in 1:d
+                    c = Zb[ii, ii]
+                    if c != 0.0
+                        gk = bg[k]
+                        for p in 1:n
+                            g[p] += c * gk[p]
+                        end
+                    end
+                    k += 1
+                    for jj in (ii + 1):d
+                        c = Zb[ii, jj]
+                        if c != 0.0
+                            gk = bg[k]
+                            for p in 1:n
+                                g[p] += c * gk[p]
+                            end
+                        end
+                        k += 1
+                    end
+                end
+            else
+                i, bi = owners[b]
+                g .+= _block_grad_fallback(Zb, i, bi)
+            end
         end
         return g
     end
@@ -275,24 +402,6 @@ function _sqsdp_dual_recovery!(
             end
         end
         return rp
-    end
-    # Evaluate one semidefinite block at a perturbed point inside a domain
-    # guard: a trial direction can leave a block's domain (e.g. a sqrt or
-    # inverse inside a nonlinear LMI). Returns nothing on failure/non-finite.
-    function _block_at(i, bi, z)
-        v = try
-            _sd_blocks_hook(sd_fs[i], z)[bi]
-        catch
-            return nothing
-        end
-        v === nothing && return nothing
-        M = try
-            Matrix(v)
-        catch
-            return nothing
-        end
-        all(isfinite, M) || return nothing
-        return M
     end
     function _dp_along(r)
         h = 1e-6 * (1 + norm(x, Inf)) / max(norm(r), 1e-12)
@@ -664,24 +773,29 @@ function optimize!(workspace::SQSDPWorkspace)
         # matrix only, so a full step can cross the cone boundary and make
         # the next base point unusable for the barrier sub-solver.
         αstep = 1.0
+        accepted = false
         xnew = x .+ d0
-        interior = nsd == 0 || _sqsdp_strictly_feasible(model, xnew)
-        tries = 0
-        while !interior && tries < 30
-            αstep *= 0.5
+        d = d0
+        m0 = _merit(x)
+        # Backtrack along the trial direction for both strict PSD interiority
+        # and the AL merit ratio (a projected/Armijo line search instead of
+        # rejecting every step whose full-step ratio is too small).
+        for tries in 1:31
             xnew = x .+ αstep .* d0
             interior = nsd == 0 || _sqsdp_strictly_feasible(model, xnew)
-            tries += 1
-        end
-        d = αstep .* d0
-        accepted = false
-        if interior
-            # trust-region ratio on the AL merit
-            m0 = _merit(x)
-            mnew = _merit(xnew)
-            ared = m0 - mnew
-            pred = -(dot(gL, d) + 0.5 * dot(d, _bapply(d)))
-            accepted = isfinite(ared) && pred > 0 && ared / pred > η
+            if interior
+                dt = αstep .* d0
+                mnew = _merit(xnew)
+                ared = m0 - mnew
+                pred = -(dot(gL, dt) + 0.5 * dot(dt, _bapply(dt)))
+                if isfinite(ared) && isfinite(pred) && pred > 0 && ared / pred > η
+                    d = dt
+                    accepted = true
+                    break
+                end
+            end
+            tries == 31 && break
+            αstep *= 0.5
         end
         if accepted
             # secant pair from merit-gradient differences at the FIXED
@@ -732,5 +846,12 @@ function optimize!(workspace::SQSDPWorkspace)
         status = :numerical_error
     end
     workspace.state = (x=copy(x), y, λ, Y, status=status, residuals=final_kkt, Δ=Δ)
-    return SQSDPResult(copy(x), fmin, nothing, keep_all ? trajectory : nothing, status)
+    return SQSDPResult(
+        copy(x),
+        fmin,
+        nothing,
+        keep_all ? trajectory : nothing,
+        status,
+        _result_convstate(status, final_kkt, ctol),
+    )
 end

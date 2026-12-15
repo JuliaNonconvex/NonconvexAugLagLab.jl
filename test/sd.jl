@@ -326,3 +326,22 @@ end
     @test r.status == :kkt_converged
     @test norm(r.minimizer[:x] - [-0.2, 1.2]) < 1e-3
 end
+
+@testitem "SQSDP: result convergence snapshot" begin
+    using NonconvexAugLagLab,
+        NonconvexCore, NonconvexIpopt, NonconvexSemidefinite, Test, LinearAlgebra
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_sd_constraint!(m, x -> [x[1] - 2.0;;])
+    opts = SQSDPOptions(;
+        max_iter=30,
+        sub_solver=BarrierAlg(IpoptAlg()),
+        sub_options=BarrierOptions(sub_options=IpoptOptions(print_level=0)),
+    )
+    r = optimize(m, SQSDPAlg(), [3.0]; options=opts)
+    @test r.status == :kkt_converged
+    @test r.convstate !== nothing
+    @test r.convstate.kkt_converged
+    @test r.convstate.converged
+    @test r.convstate.infeas_converged
+end

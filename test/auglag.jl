@@ -1963,17 +1963,25 @@ end
     using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
     const NAL = NonconvexAugLagLab
     # The feasible-side PBM kernel is derivative-consistent with the
-    # multiplier update map λ/(1 - λ g / b) everywhere on g ≤ 0 (and strictly
-    # decreases the effective multiplier for strictly feasible rows).
+    # multiplier update map u/(1 - r g / u) everywhere on g ≤ 0, and its
+    # value/first/second derivatives join the PHR branch C² at g = 0.
     u = 1.5
-    c = 4.0
+    r = 4.0
     h = 1e-6
     for g in (-2.0, -0.5, 0.0)
-        vp = NAL._pbm_barrier([g + h], [u], c)
-        vm = NAL._pbm_barrier([g - h], [u], c)
-        @test (vp - vm) / (2h) ≈ u / (1 - u * g / c) atol = 1e-5
+        vp = NAL._pbm_barrier([g + h], [u], r)
+        vm = NAL._pbm_barrier([g - h], [u], r)
+        @test (vp - vm) / (2h) ≈ u / (1 - r * g / u) atol = 1e-5
     end
-    @test (u / (1 - u * (-2.0) / c)) < u
+    @test (u / (1 - r * (-2.0) / u)) < u
+    # value and second-derivative matching at the join with the PHR branch
+    @test NAL._pbm_barrier([0.0], [u], r) == 0.0
+    @test NAL._phr_value([0.0], [u], r) == 0.0
+    dleft = (NAL._pbm_barrier([-h], [u], r) - NAL._pbm_barrier([0.0], [u], r)) / (-h)
+    dphr = (NAL._phr_value([h], [u], r) - NAL._phr_value([0.0], [u], r)) / h
+    @test dleft ≈ dphr atol = 1e-3
+    dleft_h = (NAL._pbm_barrier([-2h], [u], r) - NAL._pbm_barrier([-h], [u], r)) / (-h)
+    @test (dleft_h - dleft) / (-h) ≈ r atol = 1e-2
     # elastic_bound is validated and threaded into the elastic submodel
     @test_throws ArgumentError AugLagOptions(; elastic_bound=0.0)
     m = Model(x -> x[1]^2)
@@ -2060,6 +2068,42 @@ end
         feas_tol=1e-6,
     )
     g = -5e-7
-    μ_expect = 0.5 / (1 - 0.5 * g / 10.0)
+    μ_expect = 0.5 / (1 - 10.0 * g / 0.5)
     @test res.comp_scaled ≈ abs(μ_expect * g) atol = 1e-10
+end
+
+@testitem "AugLagAlg: result convstate and composite buffer isolation" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    m = Model(x -> sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    r = optimize(m, AugLagAlg(), [0.0, 0.0])
+    @test r.status == :kkt_converged
+    @test r.convstate !== nothing
+    @test r.convstate.kkt_converged
+    @test r.convstate.converged
+    @test isfinite(r.convstate.kkt_residual)
+    # CompositeHessianApprox passes a fresh corrected secant pair to update!,
+    # so a custom model that stores the vector reference is not corrupted by
+    # the scratch pool.
+    struct StoreYApprox <: AbstractHessianApprox
+        ys::Vector{Vector{Float64}}
+    end
+    NAL.init!(H::StoreYApprox, n, x0) = H
+    NAL.apply!(Hv, ::StoreYApprox, v) = (Hv .= v)
+    NAL.solve!(d, ::StoreYApprox, g) = (d .= g)
+    function NAL.update!(H::StoreYApprox, s, y)
+        push!(H.ys, y)
+        return H
+    end
+    qn = StoreYApprox(Vector{Vector{Float64}}())
+    comp = NAL.CompositeHessianApprox(qn, x -> ())
+    NAL.init!(comp, 2, zeros(2))
+    y1 = [1.0, 2.0]
+    y2 = [3.0, 4.0]
+    NAL.update!(comp, [0.5, 0.0], y1)
+    NAL.update!(comp, [0.5, 0.0], y2)
+    @test qn.ys[1] == y1
+    @test qn.ys[2] == y2
 end

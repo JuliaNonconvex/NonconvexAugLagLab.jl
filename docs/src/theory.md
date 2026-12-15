@@ -212,28 +212,31 @@ lighter objective but slightly violate the stress limit.
 ## The penalty-barrier-multiplier method (PBM)
 
 The classical ALM treats violations quadratically. The PBM of Ben-Tal &
-Zibulevsky (used by PENNON) replaces the inequality term with a shifted
-logarithmic barrier:
+Zibulevsky (used by PENNON) replaces the inequality term with a
+quadratic-log penalty/barrier kernel matching the PHR quadratic across the
+feasible/infeasible switch. With the package convention $g_i \le 0$
+feasible and penalty $r_i = \rho w_i$:
 
-$$F(x, u, c) = f(x) + \sum_i c_i \log\!\left(1 + \frac{u_i g_i(x)}{c_i}\right), \qquad
-\frac{u_i g_i(x)}{c_i} > -1,$$
+$$\phi_F(g; u, r) = -\frac{u^2}{r}\log\!\left(1 - \frac{r g}{u}\right)
+\quad (g \le 0,\ u > 0),\qquad
+\phi_I(g; u, r) = \frac{\max(0, u + r g)^2 - u^2}{2r}
+\quad (g > 0).$$
 
-with the multiplier update $u_i^{k+1} = u_i^k \,/\, (1 + u_i^k g_i(x^k)/c_i)$
-and a penalty increase when progress stalls. Stationarity of the
-subproblem gives $\nabla f + \sum_i \frac{u_i}{1 + u_i g_i / c_i} \nabla g_i = 0$,
-so the effective multiplier is $\lambda_i = u_i/(1 + u_i g_i/c_i)$ — the
-fixed point of the update is exactly the KKT complementarity, and on the
-feasible side ($g_i < 0$) the multipliers *grow*, sharpening the barrier
-near the boundary. Re-measured on the released 0.2.5 code the PBM mode is
-*not* suited to the TopOpt local-stress benchmark: it converges to a
-near-solid, stress-inactive design (objective +0.52 vs −0.24 for the
-classical quadratic mode) and is worse on PGLib case5 (gap 0.15 vs 0.10).
-The classical quadratic mode (`penalty = :quadratic`) remains the default;
-the PBM/mixed modes are options for their barrier-type niche. In [`AugLagAlg`](@ref) the PBM term applies on the
-feasible side while the infeasible side falls back to the PHR kernel — the
-standard globalization of the barrier domain
-(`penalty = :pbm`, or `:mixed` for quadratic semidefinite terms); both
-sides join $C^1$ at $g = 0$.
+The feasible branch has derivative $u/(1 - r g/u)$ and second derivative
+$r/(1-rg/u)^2$; at $g=0$ value, first and second derivatives match the
+PHR branch for active $u>0$ (a $C^2$ join). The multiplier update
+$u_i^{k+1} = u_i^k/(1 - r_i g_i/u_i)$ (PHR on the infeasible side)
+therefore uses exactly the kernel derivative, and the effective multiplier
+decreases quadratically on strictly feasible rows toward zero — no
+clipping or active-set pruning heuristic is needed, and the kernel is
+defined for all $g$ without a singularity on the feasible side. Re-measured
+on the released 0.2.5 code the PBM mode is *not* suited to the TopOpt
+local-stress benchmark: it converges to a near-solid, stress-inactive
+design (objective +0.52 vs −0.24 for the classical quadratic mode) and is
+worse on PGLib case5 (gap 0.15 vs 0.10). The classical quadratic mode
+(`penalty = :quadratic`) remains the default; the PBM/mixed modes are
+options for their barrier-type niche (`penalty = :pbm`, or `:mixed` for
+quadratic equalities).
 
 ## Projected ALM for semidefinite constraints
 
