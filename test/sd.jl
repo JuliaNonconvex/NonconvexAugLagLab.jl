@@ -146,22 +146,28 @@ end
 @testitem "AugLagAlg: chordal-decomposed sd constraint (block evaluation)" begin
     using NonconvexAugLagLab, NonconvexSemidefinite, Test, LinearAlgebra, SparseArrays
 
-    # min (x₁ - 1)² + (x₂ - 1)² s.t. tridiag(x₁, x₂) ⪰ 0, chordally decomposed.
-    P(x) = [x[1] 0.25 0.0 0.0; 0.25 x[2] 0.25 0.0; 0.0 0.25 x[1] 0.25; 0.0 0.0 0.25 x[2]]
-    m = Model(x -> (x[1] - 1)^2 + (x[2] - 1)^2)
-    addvar!(m, [0.0, 0.0], [5.0, 5.0])
-    add_sd_constraint!(m, P)
-    vm = NonconvexCore.tovecmodel(m)[1]
-    dm = chordal_decompose(vm, sparse(P(vm.init) .!= 0))
-    @test length(dm.sd_constraints.fs) == 1
-    @test dm.sd_constraints.fs[1] isa NonconvexSemidefinite.BlockSDConstraint
+    if !isdefined(NonconvexSemidefinite, :chordal_decompose)
+        # The registered 0.4.x has no chordal machinery (0.5, PR #37).
+        @test_skip "chordal decomposition requires NonconvexSemidefinite 0.5"
+    else
+        # min (x₁ - 1)² + (x₂ - 1)² s.t. tridiag(x₁, x₂) ⪰ 0, chordally decomposed.
+        P(x) =
+            [x[1] 0.25 0.0 0.0; 0.25 x[2] 0.25 0.0; 0.0 0.25 x[1] 0.25; 0.0 0.0 0.25 x[2]]
+        m = Model(x -> (x[1] - 1)^2 + (x[2] - 1)^2)
+        addvar!(m, [0.0, 0.0], [5.0, 5.0])
+        add_sd_constraint!(m, P)
+        vm = NonconvexCore.tovecmodel(m)[1]
+        dm = chordal_decompose(vm, sparse(P(vm.init) .!= 0))
+        @test length(dm.sd_constraints.fs) == 1
+        @test dm.sd_constraints.fs[1] isa NonconvexSemidefinite.BlockSDConstraint
 
-    r = NonconvexCore.optimize(
-        dm, AugLagAlg(), [2.0, 2.0]; options=AugLagOptions(rho_init=100.0)
-    )
-    @test abs(r.minimizer[1] - 1.0) < 5e-2
-    @test abs(r.minimizer[2] - 1.0) < 5e-2
-    @test minimum(eigvals(Symmetric(P(r.minimizer)))) >= -1e-5
+        r = NonconvexCore.optimize(
+            dm, AugLagAlg(), [2.0, 2.0]; options=AugLagOptions(rho_init=100.0)
+        )
+        @test abs(r.minimizer[1] - 1.0) < 5e-2
+        @test abs(r.minimizer[2] - 1.0) < 5e-2
+        @test minimum(eigvals(Symmetric(P(r.minimizer)))) >= -1e-5
+    end
 end
 
 @testitem "AugLagAlg: sd cone residuals, raw violation and infeasibility scope" begin
@@ -172,7 +178,7 @@ end
     add_sd_constraint!(m, x -> [x[1] - 2.0;;])
     vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0])
     sel = RelaxConstraintSelection(sd=true, eq=false, ineq=false)
-    eq_rel, ineq_rel, sd_rel, _ = NAL._subproblem(vm, sel, nothing)
+    eq_rel, ineq_rel, sd_rel, _, _ = NAL._subproblem(vm, sel, nothing)
     # the raw (unscaled) violation metric includes the relaxed sd blocks
     @test NAL._raw_violation(vm, eq_rel, ineq_rel, sd_rel, [0.0]) ≈ 2.0
     @test NAL._raw_violation(vm, eq_rel, ineq_rel, sd_rel, [2.0]) ≈ 0.0
@@ -194,7 +200,7 @@ end
     addvar!(mlog, [0.5], [5.0])
     add_sd_constraint!(mlog, x -> [x[1];;])
     vml, _, _ = NonconvexCore.tovecmodel(mlog, [1.0])
-    eq_l, ineq_l, sd_l, _ = NAL._subproblem(
+    eq_l, ineq_l, sd_l, _, _ = NAL._subproblem(
         vml, RelaxConstraintSelection(sd=true, eq=false, ineq=false), nothing
     )
     ρ = 0.5

@@ -27,7 +27,8 @@
 # one workspace (`warm_continue = true`). See docs/theory for the details.
 
 """
-    RelaxConstraintSelection(; eq = true, ineq = true, sd = true, labels = nothing)
+    RelaxConstraintSelection(; eq = true, ineq = true, sd = true, sets = true,
+                              labels = nothing)
 
 Selects which constraints are relaxed into the augmented Lagrangian. Each
 kind entry is `true` (relax all of that kind), `false` (keep all hard) or a
@@ -37,9 +38,17 @@ vector of constraint indices (relax those only). In addition, `labels`
 friends) contain one of the given labels — independently of the kind
 selection. Box constraints are always handled by the sub-solver.
 
+`sets` selects the function-in-set constraints (`NonconvexCore.FunctionInSet`).
+Relaxing one splits its components into the equivalent classical
+constraints (equality components as equalities, order/simplex/chance
+components as inequalities, `PSDCone` components as semidefinite
+constraints handled by the projected augmented Lagrangian — which requires
+NonconvexSemidefinite to be loaded); the split components are then always
+relaxed.
+
 ```julia
 # relax every constraint carrying the :relax flag, keep the rest hard
-RelaxConstraintSelection(eq = false, ineq = false, sd = false, labels = [:relax])
+RelaxConstraintSelection(eq = false, ineq = false, sd = false, sets = false, labels = [:relax])
 
 # all equalities, plus anything flagged :relax
 RelaxConstraintSelection(labels = :relax)
@@ -49,19 +58,20 @@ struct RelaxConstraintSelection
     eq::Union{Bool,AbstractVector{Int}}
     ineq::Union{Bool,AbstractVector{Int}}
     sd::Union{Bool,AbstractVector{Int}}
+    sets::Union{Bool,AbstractVector{Int}}
     labels::Union{Nothing,Set{Symbol}}
 end
-function RelaxConstraintSelection(; eq=true, ineq=true, sd=true, labels=nothing)
+function RelaxConstraintSelection(; eq=true, ineq=true, sd=true, sets=true, labels=nothing)
     lbls = if labels === nothing
         nothing
-    elseif labels isa Union{AbstractVector,Tuple,AbstractSet}
+    elseif labels isa Union{AbstractVector,Tuple,Base.AbstractSet}
         Set(Symbol.(labels))
     else
         # a single label (Symbol or String): Symbol.(x) would broadcast
         # (and a bare Set(x) cannot iterate a scalar), so wrap it first
         Set([Symbol(labels)])
     end
-    return RelaxConstraintSelection(eq, ineq, sd, lbls)
+    return RelaxConstraintSelection(eq, ineq, sd, sets, lbls)
 end
 
 function _relaxed_indices(sel::Bool, n::Int)
@@ -112,7 +122,7 @@ end
 function SecondOrderSelection(; eq=true, ineq=true, labels=nothing)
     lbls = if labels === nothing
         nothing
-    elseif labels isa Union{AbstractVector,Tuple,AbstractSet}
+    elseif labels isa Union{AbstractVector,Tuple,Base.AbstractSet}
         Set(Symbol.(labels))
     else
         Set([Symbol(labels)])
@@ -197,6 +207,14 @@ function NonconvexCore.solver_capabilities(alg::AugLagAlg)
             nonlinear_ineq=true,
             linear_sd=true,
             nonlinear_sd=true,
+            sets_eq=true,
+            sets_ineq=true,
+            sets_sd=true,
+            sets_simplex=true,
+            sets_product=true,
+            sets_chance=true,
+            variable_sets_sd=true,
+            variable_sets_simplex=true,
             box=true,
             continuous=true,
             binary=false,
@@ -213,6 +231,14 @@ function NonconvexCore.solver_capabilities(alg::AugLagAlg)
         nonlinear_ineq=true,
         linear_sd=true,
         nonlinear_sd=true,
+        sets_eq=true,
+        sets_ineq=true,
+        sets_sd=true,
+        sets_simplex=true,
+        sets_product=true,
+        sets_chance=true,
+        variable_sets_sd=true,
+        variable_sets_simplex=true,
     )
 end
 
@@ -597,10 +623,17 @@ end
   worse final accuracy (viol 5.7e-6 vs 1.2e-6), and on Rosetta AC-OPF
   case5 it is 16% faster (217 vs 258 s) with marginally better feasibility
   (viol 0.366 vs 0.369).
-- `scaling`: normalize the relaxed constraints by their gradient magnitudes
-  and the objective by its initial magnitude (Curtis–Jiang–Robinson style
-  scaling), so the penalty applies to balanced, unit-scaled constraint
-  violations (default `true`).
+- `scaling`: normalize the relaxed constraints and the objective by their
+  reference magnitudes, so the penalty applies to balanced, unit-scaled
+  constraint violations (default `true`).
+- `scale_mode`: the constraint scale scheme — `:gradient` (default, the
+  historical scheme) uses the Curtis–Jiang–Robinson-style
+  finite-difference gradient-magnitude probe per group; `:value` scales
+  each group/component by its reference magnitude `max |c(x₀)|`.
+- `auto_weights`: (opt-in) initialize each relaxed group's penalty weight
+  from the objective/violation gradient balance at `x0` (clamped to
+  `[1, 1e6]`), so each group's penalty force balances the objective
+  gradient at unit violation (default `false`).
 - `two_level`, `two_level_iters`, `two_level_tau`: (experimental, opt-in)
   two-level semi-proximal inner loop for the semidefinite block
   (SDPNAL+-style sPADMM adapted to nonlinear `P(x)`, plan S2 option B):
@@ -675,6 +708,7 @@ mutable struct AugLagOptions{S,R,W}
     rho_incr::Real
     rho_decr::Real
     auto_rho_init::Bool
+    auto_weights::Bool
     curvature::Symbol
     prox::Real
     max_iter::Int
@@ -684,6 +718,7 @@ mutable struct AugLagOptions{S,R,W}
     weights::W
     lsq_multipliers::Bool
     scaling::Bool
+    scale_mode::Symbol
     memory::Int
     qn_outer_reset::Symbol
     elastic::Bool
@@ -741,6 +776,7 @@ function AugLagOptions(;
     rho_incr::Real=10.0,
     rho_decr::Real=10.0,
     auto_rho_init::Bool=false,
+    auto_weights::Bool=false,
     curvature::Symbol=:lbfgs,
     prox::Real=0.0,
     max_iter::Int=1000,
@@ -750,6 +786,7 @@ function AugLagOptions(;
     weights=nothing,
     lsq_multipliers::Bool=true,
     scaling::Bool=true,
+    scale_mode::Symbol=:gradient,
     memory::Int=50,
     qn_outer_reset::Symbol=:never,
     elastic::Bool=false,
@@ -811,6 +848,8 @@ function AugLagOptions(;
     first_sub_iters >= 1 || throw(ArgumentError("first_sub_iters must be >= 1"))
     max_time > 0 || throw(ArgumentError("max_time must be positive"))
     kkt_tol > 0 || throw(ArgumentError("kkt_tol must be positive"))
+    scale_mode in (:value, :gradient) ||
+        throw(ArgumentError("scale_mode must be :value or :gradient"))
     (second_order === nothing || second_order isa SecondOrderSelection) ||
         throw(ArgumentError("second_order must be a SecondOrderSelection or nothing"))
     two_level_iters >= 1 || throw(ArgumentError("two_level_iters must be >= 1"))
@@ -862,6 +901,7 @@ function AugLagOptions(;
         rho_incr,
         rho_decr,
         auto_rho_init,
+        auto_weights,
         curvature,
         prox,
         max_iter,
@@ -871,6 +911,7 @@ function AugLagOptions(;
         weights,
         lsq_multipliers,
         scaling,
+        scale_mode,
         memory,
         qn_outer_reset,
         elastic,
@@ -1022,11 +1063,35 @@ function Workspace(
                 "or pass a sub_alg.",
             ),
         )
+        nsets = length(_relaxed_indices(sel.sets, model.set_constraints, sel.labels))
+        ntotal_sets = length(model.set_constraints.fs)
+        nsets == ntotal_sets || throw(
+            ArgumentError(
+                "AugLagAlg() cannot keep function-in-set constraints hard for the " *
+                "built-in QuasiNewtonAlg; relax them (`RelaxConstraintSelection(sets = true)`) " *
+                "or pass a sub_alg.",
+            ),
+        )
         # kept (non-relaxed) equality/inequality constraints are allowed:
         # they are folded into the built-in subproblem as a smooth quadratic
         # penalty with weight hard_rho (see the hard_rho option).
     end
     return AugLagWorkspace(model, copy(x0), options, optimizer.sub_alg, nothing)
+end
+
+# Convenience: default to the model's initial point when no x0 is given.
+function Workspace(
+    model::VecModel,
+    optimizer::AugLagAlg,
+    args...;
+    options::AugLagOptions=AugLagOptions(),
+    kwargs...,
+)
+    isempty(args) &&
+        return Workspace(model, optimizer, getinit(model); options=options, kwargs...)
+    return Workspace(
+        model, optimizer, args[1], Base.tail(args)...; options=options, kwargs...
+    )
 end
 
 # ------------------------------------------------------------------
@@ -1061,22 +1126,32 @@ function _subproblem(
     eq_rel = _relaxed_indices(sel.eq, model.eq_constraints, sel.labels)
     ineq_rel = _relaxed_indices(sel.ineq, model.ineq_constraints, sel.labels)
     sd_rel = _relaxed_indices(sel.sd, model.sd_constraints, sel.labels)
-    kept_eq = VectorOfFunctions([
-        c for (i, c) in enumerate(model.eq_constraints.fs) if !(i in eq_rel)
-    ],)
-    kept_ineq = VectorOfFunctions([
-        c for (i, c) in enumerate(model.ineq_constraints.fs) if !(i in ineq_rel)
-    ],)
-    kept_sd = VectorOfFunctions([
-        c for (i, c) in enumerate(model.sd_constraints.fs) if !(i in sd_rel)
-    ],)
+    sets_rel = _relaxed_indices(sel.sets, model.set_constraints, sel.labels)
+    kept_eq = VectorOfFunctions(
+        EqConstraint[c for (i, c) in enumerate(model.eq_constraints.fs) if !(i in eq_rel)]
+    )
+    kept_ineq = VectorOfFunctions(
+        IneqConstraint[
+            c for (i, c) in enumerate(model.ineq_constraints.fs) if !(i in ineq_rel)
+        ],
+    )
+    kept_sd = VectorOfFunctions(
+        SDConstraint[c for (i, c) in enumerate(model.sd_constraints.fs) if !(i in sd_rel)]
+    )
+    kept_sets = VectorOfFunctions(
+        FunctionInSet[
+            c for (i, c) in enumerate(model.set_constraints.fs) if !(i in sets_rel)
+        ],
+    )
     return eq_rel,
-    ineq_rel, sd_rel,
+    ineq_rel, sd_rel, sets_rel,
     VecModel(
         model.objective,
         kept_eq,
         kept_ineq,
         kept_sd,
+        kept_sets,
+        VariableInSet[],
         model.box_min,
         model.box_max,
         model.init,
@@ -1160,6 +1235,37 @@ function _unit_weights(weights, indices)
     return w
 end
 
+# The per-group penalty-gradient weight of one group: w = |grad f| / |grad
+# 1/2||viol||^2| at x0, clamped so each group's penalty force at unit
+# violation balances the objective gradient (auto_weights).
+function _auto_weight(g, x, gscale)
+    _, dg = NonconvexCore.value_gradient(z -> sum(abs2, _vecval(g(z))) / 2, x)
+    dg === nothing && return 1.0
+    return clamp(gscale / max(norm(dg), 1e-8), 1.0, 1e6)
+end
+function _auto_weight_set(model, i, x, sc, gscale)
+    g = z -> _set_violation(model, i, z, sc)
+    _, dg = NonconvexCore.value_gradient(z -> sum(abs2, g(z)) / 2, x)
+    dg === nothing && return 1.0
+    return clamp(gscale / max(norm(dg), 1e-8), 1.0, 1e6)
+end
+
+# The per-group weights in the order [eq; ineq; sets]; copied and validated
+# so options are never mutated or aliased across kinds.
+function _group_weights(weights, neq, nineq, nsets)
+    n = neq + nineq + nsets
+    weights === nothing && return (ones(neq), ones(nineq), ones(nsets))
+    length(weights) == n || throw(
+        ArgumentError(
+            "weights must have one entry per relaxed constraint group in the order [eq; ineq; sets] ($n groups), got $(length(weights)).",
+        ),
+    )
+    w = Float64.(collect(weights))
+    all(x -> isfinite(x) && x > 0, w) ||
+        throw(ArgumentError("weights entries must be positive and finite."))
+    return (w[1:neq], w[(neq + 1):(neq + nineq)], w[(neq + nineq + 1):end])
+end
+
 # ------------------------------------------------------------------
 # Powell-Hestenes-Rockafellar (PHR) kernel for scalar inequalities
 # ------------------------------------------------------------------
@@ -1193,7 +1299,7 @@ end
 # Multiplier buffers per constraint group (one vector of multipliers per
 # relaxed constraint).
 function _init_multipliers(model, sel, x0=model.init)
-    eq_rel, ineq_rel, _, _ = _subproblem(model, sel, nothing)
+    eq_rel, ineq_rel, _, _, _ = _subproblem(model, sel, nothing)
     y = [zeros(length(_vecval(model.eq_constraints.fs[i](x0)))) for i in eq_rel]
     λ = [zeros(length(_vecval(model.ineq_constraints.fs[i](x0)))) for i in ineq_rel]
     return y, λ
@@ -1209,61 +1315,66 @@ end
 # the largest gradient magnitude at the initial point (capped below at 1) and
 # the objective by its initial magnitude, then run the classical algorithm on
 # the balanced problem; the returned objective is unscaled.
-function _group_scales(model::VecModel, sel, x0)
-    eq_rel, ineq_rel, _, _ = _subproblem(model, sel, nothing)
+function _group_scales(model::VecModel, sel, x0, scale_mode::Symbol=:gradient)
+    eq_rel, ineq_rel, _, _, _ = _subproblem(model, sel, nothing)
     scales = Float64[]
-    # Gradient-magnitude scale from one finite-difference probe per group:
-    # ‖c(x₀ + δ) - c(x₀)‖ / ‖δ‖ estimates the group's gradient magnitude
-    # without materializing any Jacobian (a full Jacobian of a large
-    # vector-valued constraint would be an N×N dense matrix). The probe is
-    # kept inside the box (clipped to the finite bounds), with a backward
-    # fallback when the forward probe fails or leaves the constraint's
-    # domain (non-finite values), and a scale-1 fallback when both fail.
-    δ = 1e-6 .* (1 .+ abs.(x0))
-    # per-coordinate step clipped by the distance to the finite bounds (a
-    # plain clamp of the endpoint would jump across the whole box when x0
-    # lies outside it, corrupting the gradient-magnitude estimate)
-    sp = min.(δ, max.(model.box_max .- x0, 0.0))
-    sm = min.(δ, max.(x0 .- model.box_min, 0.0))
-    xp = x0 .+ sp
-    xm = x0 .- sm
-    np = norm(sp)
-    nm = norm(sm)
-    for (kind, rel) in (("eq", eq_rel), ("ineq", ineq_rel))
-        fs = kind == "eq" ? model.eq_constraints.fs : model.ineq_constraints.fs
-        for i in rel
-            c = fs[i]
-            c0 = _vecval(c(x0))
-            finite0 = all(isfinite, c0)
-            d = 0.0
-            if finite0 && np > 0
-                c1 = try
-                    _vecval(c(xp))
-                catch
-                    nothing
-                end
-                if c1 !== nothing && all(isfinite, c1)
-                    d = norm(c1 .- c0) / np
-                end
+    if scale_mode === :value
+        # Value-based scaling: each group by its reference magnitude.
+        for (kind, rel) in (("eq", eq_rel), ("ineq", ineq_rel))
+            fs = kind == "eq" ? model.eq_constraints.fs : model.ineq_constraints.fs
+            for i in rel
+                v0 = _vecval(fs[i](x0))
+                sc = maximum(abs, v0)
+                push!(scales, (isfinite(sc) && sc >= 1.0) ? sc : 1.0)
             end
-            if d == 0.0 && finite0 && nm > 0
-                c1 = try
-                    _vecval(c(xm))
-                catch
-                    nothing
+        end
+    else
+        # Gradient-magnitude scale from one finite-difference probe per
+        # group (clipped to the box, with a backward fallback and a
+        # scale-1 fallback for domain failures; see the guarded probes).
+        δ = 1e-6 .* (1 .+ abs.(x0))
+        sp = min.(δ, max.(model.box_max .- x0, 0.0))
+        sm = min.(δ, max.(x0 .- model.box_min, 0.0))
+        xp = x0 .+ sp
+        xm = x0 .- sm
+        np = norm(sp)
+        nm = norm(sm)
+        for (kind, rel) in (("eq", eq_rel), ("ineq", ineq_rel))
+            fs = kind == "eq" ? model.eq_constraints.fs : model.ineq_constraints.fs
+            for i in rel
+                c = fs[i]
+                c0 = _vecval(c(x0))
+                finite0 = all(isfinite, c0)
+                d = 0.0
+                if finite0 && np > 0
+                    c1 = try
+                        _vecval(c(xp))
+                    catch
+                        nothing
+                    end
+                    if c1 !== nothing && all(isfinite, c1)
+                        d = norm(c1 .- c0) / np
+                    end
                 end
-                if c1 !== nothing && all(isfinite, c1)
-                    d = norm(c1 .- c0) / nm
+                if d == 0.0 && finite0 && nm > 0
+                    c1 = try
+                        _vecval(c(xm))
+                    catch
+                        nothing
+                    end
+                    if c1 !== nothing && all(isfinite, c1)
+                        d = norm(c1 .- c0) / nm
+                    end
                 end
+                push!(scales, max(1.0, isfinite(d) ? d : 0.0))
             end
-            push!(scales, max(1.0, isfinite(d) ? d : 0.0))
         end
     end
     return eq_rel, ineq_rel, scales
 end
 
-function _scaled_problem(model::VecModel, sel, x0)
-    eq_rel, ineq_rel, scales = _group_scales(model, sel, x0)
+function _scaled_problem(model::VecModel, sel, x0, scale_mode::Symbol=:gradient)
+    eq_rel, ineq_rel, scales = _group_scales(model, sel, x0, scale_mode)
     # Scaled constraint functions: c̃(x) = c(x) / d.
     eq_fs = [
         (x -> _vecval(model.eq_constraints.fs[eq_rel[i]](x)) ./ scales[i]) for
@@ -1279,8 +1390,6 @@ function _scaled_problem(model::VecModel, sel, x0)
     return eq_fs, ineq_fs, scales
 end
 
-# Scaled augmented Lagrangian objective: same structure as the classical one,
-# evaluated on the pre-scaled constraint functions and scaled objective.
 function _auglag_objective_scaled(
     model::VecModel,
     sel,
@@ -1623,6 +1732,7 @@ end
 # Jᵀv is one reverse pass.
 function _analytical_al_gradient(a::AnalyticalALObjective, x)
     _, ∇f = NonconvexCore.value_gradient(a.scaled_obj, x)
+    ∇f === nothing && (∇f = zeros(length(x)))
     g = copy(∇f)
     for (k, c) in enumerate(a.eq_fs)
         cv = _vecval(c(x))
@@ -1659,7 +1769,7 @@ end
 # Violation measure of the relaxed constraints on the scaled functions.
 # The relaxed indices are passed in (they are computed once per solve;
 # recomputing the subproblem decomposition per call is a hot-path cost).
-function _scaled_violation(eq_fs, ineq_fs, sd_rel, model, x)
+function _scaled_violation(eq_fs, ineq_fs, sd_rel, sets_rel, model, x, set_scales=nothing)
     v = Float64[]
     for c in eq_fs
         append!(v, abs.(_vecval(c(x))))
@@ -1670,7 +1780,14 @@ function _scaled_violation(eq_fs, ineq_fs, sd_rel, model, x)
     for i in sd_rel
         append!(v, _sd_violation(model, i, x))
     end
+    for (k, i) in enumerate(sets_rel)
+        sc = set_scales === nothing ? nothing : set_scales[k]
+        append!(v, _set_violation(model, i, x, sc))
+    end
     return v
+end
+function _scaled_violation(eq_fs, ineq_fs, sd_rel, model::VecModel, x)
+    return _scaled_violation(eq_fs, ineq_fs, sd_rel, Int[], model, x, nothing)
 end
 
 # Raw scaled constraint values at x (signed equalities, inequalities as-is)
@@ -1753,6 +1870,11 @@ function _kkt_residuals(
     b_ineq=nothing,
     eqvals=nothing,
     ineqvals=nothing,
+    sets_rel=Int[],
+    Msets=nothing,
+    set_scales=nothing,
+    w_sets=nothing,
+    kept_sets=(),
 )
     neq = length(eq_rel)
     use_eqvals = eqvals !== nothing && length(eqvals) == length(eq_rel)
@@ -1764,9 +1886,13 @@ function _kkt_residuals(
         for i in sd_rel
             append!(v, _sd_violation(model, i, x))
         end
+        for (k, i) in enumerate(sets_rel)
+            sc = set_scales === nothing ? nothing : set_scales[k]
+            append!(v, _set_violation(model, i, x, sc))
+        end
         norm(v, Inf)
     else
-        norm(_scaled_violation(eq_fs, ineq_fs, sd_rel, model, x), Inf)
+        norm(_scaled_violation(eq_fs, ineq_fs, sd_rel, sets_rel, model, x, set_scales), Inf)
     end
     feas_raw = 0.0
     for (k, i) in enumerate(eq_rel)
@@ -1788,6 +1914,10 @@ function _kkt_residuals(
     for i in sd_rel
         feas_raw = max(feas_raw, norm(_sd_violation(model, i, x), Inf))
     end
+    for (k, i) in enumerate(sets_rel)
+        sc = set_scales === nothing ? nothing : set_scales[k]
+        feas_raw = max(feas_raw, norm(_set_violation(model, i, x, sc), Inf))
+    end
     # kept-hard residuals (raw units only; the kept constraints are not
     # part of the CJR scaling)
     hard_feas_raw = 0.0
@@ -1799,6 +1929,9 @@ function _kkt_residuals(
     end
     for i in kept_sd_idx
         hard_feas_raw = max(hard_feas_raw, norm(_sd_violation(model, i, x), Inf))
+    end
+    for c in kept_sets
+        hard_feas_raw = max(hard_feas_raw, norm(NonconvexCore.set_violation(c, x), Inf))
     end
     box_viol = 0.0
     for j in eachindex(x)
@@ -1861,6 +1994,18 @@ function _kkt_residuals(
         model, sd_rel, x, Y, ρ; penalty=penalty
     )
     isempty(sd_gstat) || (g .+= fscale .* sd_gstat)
+    if !isempty(sets_rel) && Msets !== nothing
+        ws = w_sets === nothing ? ones(length(sets_rel)) : w_sets
+        for (k, i) in enumerate(sets_rel)
+            sc = set_scales === nothing ? nothing : set_scales[k]
+            gJ = NonconvexCore.value_gradient(
+                z -> _set_terms(model, i, ρ, z, Msets[k], penalty, sc, ws[k]), x
+            )[2]
+            gJ === nothing || (g .+= fscale .* gJ)
+            set_comp = _set_complementarity(model, i, x, Msets[k], sc)
+            comp_scaled = max(comp_scaled, set_comp)
+        end
+    end
     if kept_penalty
         # the built-in sub-solver folds kept constraints in as a smooth
         # quadratic penalty (hard_rho/2·‖c‖² in the RAW units of the kept
@@ -1884,7 +2029,11 @@ function _kkt_residuals(
     stat_scaled = stat_raw / fscale
     # KKT success is only claimable when every constraint multiplier is
     # available (kept-hard constraints have no multiplier source here)
-    stat_complete = isempty(kept_eq.fs) && isempty(kept_ineq.fs) && isempty(kept_sd_idx)
+    stat_complete =
+        isempty(kept_eq.fs) &&
+        isempty(kept_ineq.fs) &&
+        isempty(kept_sd_idx) &&
+        isempty(kept_sets)
     return (
         feas_scaled=feas_scaled,
         feas_raw=feas_raw,
@@ -1955,11 +2104,19 @@ end
 # feasibility metric used to accept restoration points and to choose
 # between the final main-phase iterate and the best restoration point
 # (the restoration merit minimizes this, while the main phase's internal
-# metric is the scaled violation). Includes the relaxed semidefinite
-# violations and, when passed, the kept-hard constraints (their violation
-# is in raw units as well).
+# metric is the scaled violation). Includes relaxed semidefinite and
+# function-in-set violations plus, when passed, the kept-hard constraints.
 function _raw_violation(
-    model, eq_rel, ineq_rel, sd_rel, x; kept_eq=(), kept_ineq=(), kept_sd_idx=Int[]
+    model,
+    eq_rel,
+    ineq_rel,
+    sd_rel,
+    x;
+    kept_eq=(),
+    kept_ineq=(),
+    kept_sd_idx=Int[],
+    sets_rel=Int[],
+    set_scales=nothing,
 )
     v = 0.0
     for i in eq_rel
@@ -1970,6 +2127,10 @@ function _raw_violation(
     end
     for i in sd_rel
         v = max(v, norm(_sd_violation(model, i, x), Inf))
+    end
+    for (k, i) in enumerate(sets_rel)
+        sc = set_scales === nothing ? nothing : set_scales[k]
+        v = max(v, norm(_set_violation(model, i, x, sc), Inf))
     end
     for c in kept_eq
         v = max(v, norm(_vecval(c(x)), Inf))
@@ -1986,8 +2147,8 @@ end
 # Compatibility wrapper for the selection-based call (the hot paths pass
 # the precomputed indices).
 function _raw_violation(model, relaxed, x)
-    eq_rel, ineq_rel, sd_rel, _ = _subproblem(model, relaxed, nothing)
-    return _raw_violation(model, eq_rel, ineq_rel, sd_rel, x)
+    eq_rel, ineq_rel, sd_rel, sets_rel, _ = _subproblem(model, relaxed, nothing)
+    return _raw_violation(model, eq_rel, ineq_rel, sd_rel, x; sets_rel=sets_rel)
 end
 
 function _failed_iterate_fallback(trajectory, x_init)
@@ -1999,7 +2160,7 @@ end
 # usable iterate after a blow-up, instead of just reverting.
 function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.0)
     x̄ = copy(x)  # snapshot: the anchor must not drift with the solve
-    eq_rel, ineq_rel, sd_rel, _ = _subproblem(model, relaxed, nothing)
+    eq_rel, ineq_rel, sd_rel, sets_rel, _ = _subproblem(model, relaxed, nothing)
     kept_sd_idx = [i for i in 1:length(model.sd_constraints.fs) if !(i in sd_rel)]
     # anchor widths: relative moves are measured against each variable's
     # box width (a raw Euclidean anchor would be dominated by the widest
@@ -2022,6 +2183,9 @@ function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.
         end
         for i in sd_rel
             v += sum(abs2, _sd_violation(model, i, z))
+        end
+        for i in sets_rel
+            v += sum(abs2, _set_violation(model, i, z))
         end
         for c in submodel0.eq_constraints.fs
             v += sum(abs2, _vecval(c(z)))
@@ -2077,6 +2241,9 @@ function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.
     end
     for i in sd_rel
         push!(blocks, (:sd, z -> _sd_violation(model, i, z)))
+    end
+    for i in sets_rel
+        push!(blocks, (:sd, z -> _set_violation(model, i, z)))
     end
     for c in submodel0.eq_constraints.fs
         push!(blocks, (:eq, c))
@@ -2243,9 +2410,23 @@ end
 # is derived from the CURRENT penalty (`rho_max / ρ`), so the effective
 # group penalty `ρ·w` never exceeds `rho_max`.
 function _escalate_penalty!(
-    ρ, η, ω, w_eq, w_ineq, options, eq_rel, ineq_rel, eq_fs, ineq_fs, x
+    ρ,
+    η,
+    ω,
+    w_eq,
+    w_ineq,
+    w_sets,
+    w_max,
+    options,
+    eq_rel,
+    ineq_rel,
+    sets_rel,
+    eq_fs,
+    ineq_fs,
+    model,
+    set_scales,
+    x,
 )
-    w_max = Float64(options.rho_max) / ρ
     bumped = false
     if options.selective
         for k in eachindex(eq_rel)
@@ -2259,6 +2440,13 @@ function _escalate_penalty!(
             vk = norm(max.(_vecval(ineq_fs[k](x)), 0.0), Inf)
             if vk > η && w_ineq[k] < w_max
                 w_ineq[k] = min(w_ineq[k] * options.rho_incr, w_max)
+                bumped = true
+            end
+        end
+        for (k, i) in enumerate(sets_rel)
+            vk = norm(_set_violation(model, i, x, set_scales[k]), Inf)
+            if vk > η && w_sets[k] < w_max
+                w_sets[k] = min(w_sets[k] * options.rho_incr, w_max)
                 bumped = true
             end
         end
@@ -2281,6 +2469,9 @@ function _escalate_penalty!(
         end
         for k in eachindex(w_ineq)
             w_ineq[k] = min(w_ineq[k], w_cap)
+        end
+        for k in eachindex(w_sets)
+            w_sets[k] = min(w_sets[k], w_cap)
         end
     end
     return ρ, η, ω
@@ -2310,6 +2501,8 @@ function optimize!(workspace::AugLagWorkspace)
     @unpack lsq_multipliers, scaling, keep_all, sub_options, memory = options
     @unpack elastic, elastic_mu, elastic_bound, warm_continue = options
     @unpack qn_outer_reset = options
+    auto_weights = options.auto_weights
+    scale_mode = options.scale_mode
     @unpack filter, stall_retry, selective, safeguard, two_way = options
     anderson_ineq = options.anderson_ineq
     anderson_depth = options.anderson_depth
@@ -2362,7 +2555,9 @@ function optimize!(workspace::AugLagWorkspace)
     end
     # The starting point of this run, for the first-iteration failure fallback.
     x_init = copy(x)
-    eq_rel, ineq_rel, sd_rel, submodel0 = _subproblem(model, relaxed, options.weights)
+    eq_rel, ineq_rel, sd_rel, sets_rel, submodel0 = _subproblem(
+        model, relaxed, options.weights
+    )
     # Objective scale: minimize f/s_f so the AL objective terms are O(1).
     # (The PBM barrier parameters are calibrated to the unscaled objective,
     # so only the classical quadratic mode scales f.)
@@ -2374,7 +2569,7 @@ function optimize!(workspace::AugLagWorkspace)
     scaled_obj = fscale == 1.0 ? obj : (x -> obj(x) / fscale)
     y, λ = _init_multipliers(model, relaxed, x)
     if scaling
-        eq_fs, ineq_fs, scales = _scaled_problem(model, relaxed, x)
+        eq_fs, ineq_fs, scales = _scaled_problem(model, relaxed, x, scale_mode)
     else
         eq_fs = [model.eq_constraints.fs[i] for i in eq_rel]
         ineq_fs = [model.ineq_constraints.fs[i] for i in ineq_rel]
@@ -2386,6 +2581,7 @@ function optimize!(workspace::AugLagWorkspace)
         # escalation waste of a too-small rho_init (measured: ~130 outer
         # iterations on AC-OPF).
         _, ∇f = NonconvexCore.value_gradient(scaled_obj, x)
+        ∇f === nothing && (∇f = zeros(length(x)))
         viol0 = 0.0
         for c in eq_fs
             viol0 = max(viol0, norm(_vecval(c(x)), Inf))
@@ -2396,23 +2592,21 @@ function optimize!(workspace::AugLagWorkspace)
         ρ = clamp(norm(∇f) / max(viol0, 1e-8), 1.0, 1e6)
     end
     # Internal per-group penalty weights (selective bumps modify these; the
-    # user-provided weights are the initial values, one entry per relaxed
-    # group ordered equality groups first, then inequality groups, copied to
-    # independent Float64 arrays so the options and the two kinds never alias).
-    w_all = _unit_weights(options.weights, 1:(length(eq_fs) + length(ineq_fs)))
-    neq_groups = length(eq_fs)
-    w_eq = w_all[1:neq_groups]
-    w_ineq = w_all[(neq_groups + 1):end]
+    # user-provided weights are the initial values). The convention is one
+    # entry per relaxed group in the order [eq; ineq; sets], copied and
+    # validated by _group_weights so the options are never mutated/aliased.
+    w_eq, w_ineq, w_sets = _group_weights(
+        options.weights, length(eq_fs), length(ineq_fs), length(sets_rel)
+    )
     n = length(x)
     m_eq = sum(c -> length(_vecval(c(x))), eq_fs; init=0)
     use_elastic = elastic && m_eq > 0
     # KKT completion is claimable for the quadratic and C² PBM/mixed kernels
-    # with every constraint relaxed (the PBM effective dual is its
-    # derivative); the logdet cone barriers stay feasibility-only (their
-    # barrier complementarity gap is O(1/ρ)), kept-hard constraints have no
-    # multiplier source and the elastic slacks are not part of the original
-    # model.
-    kkt_capable = penalty in (:quadratic, :pbm, :mixed) && !use_elastic
+    # with every classical constraint relaxed (the PBM effective dual is its
+    # derivative); function-in-set constraints, the logdet cone barriers,
+    # kept-hard constraints and the elastic mode remain feasibility-only
+    # (their combined set dual residual is not part of the certified gate).
+    kkt_capable = penalty in (:quadratic, :pbm, :mixed) && !use_elastic && isempty(sets_rel)
     # Warm continuation: reuse the previous run's multipliers (rescaled to
     # the new constraint and objective scales), per-group penalty weights
     # and quasi-Newton curvature when the structure AND the algorithm
@@ -2435,6 +2629,8 @@ function optimize!(workspace::AugLagWorkspace)
             st.eq_rel == eq_rel &&
             st.ineq_rel == ineq_rel &&
             st.sd_rel == sd_rel &&
+            (!hasproperty(st, :sets_rel) || st.sets_rel == sets_rel) &&
+            (!hasproperty(st, :nsets) || st.nsets == length(sets_rel)) &&
             all(length(st.y[k]) == length(y[k]) for k in eachindex(y)) &&
             all(length(st.λ[k]) == length(λ[k]) for k in eachindex(λ)) &&
             hasproperty(st, :penalty) &&
@@ -2464,6 +2660,9 @@ function optimize!(workspace::AugLagWorkspace)
             # supply new ones for this solve
             w_eq .= st.w_eq
             w_ineq .= st.w_ineq
+            if hasproperty(st, :w_sets) && length(st.w_sets) == length(w_sets)
+                w_sets .= st.w_sets
+            end
         end
         # warm-continue the PSD multipliers when the block structure
         # matches (same count and dimensions)
@@ -2491,6 +2690,35 @@ function optimize!(workspace::AugLagWorkspace)
     # instead of the global penalty); initialized after the warm weight
     # reuse so the first barrier uses the active weights.
     b_ineq = Float64[ρ * w_ineq[k] for k in eachindex(w_ineq)]
+    # Multiplier buffers of the relaxed function-in-set constraints
+    # (y_eq, λ_ineq, Y_psd per constraint) and their Anderson histories.
+    Msets = [_set_init_multipliers(model, i, ρ) for i in sets_rel]
+    set_and_hist = [
+        (
+            Tuple{Vector{Float64},Vector{Float64}}[],
+            Tuple{Vector{Float64},Vector{Float64}}[],
+        ) for _ in sets_rel
+    ]
+    # Set-constraint component scales (with scaling on, per scale_mode;
+    # otherwise unit scales).
+    set_scales = if options.scaling
+        [_set_scales(model, i, x, scale_mode) for i in sets_rel]
+    else
+        [
+            fill(1.0, length(NonconvexCore.components(model.set_constraints.fs[i].set))) for i in sets_rel
+        ]
+    end
+    if auto_weights
+        _, ∇f0 = NonconvexCore.value_gradient(obj, x)
+        ∇f0 === nothing && (∇f0 = zeros(length(x)))
+        gscale = max(norm(∇f0), 1e-8)
+        w_eq = [_auto_weight(c, x, gscale) for c in eq_fs]
+        w_ineq = [_auto_weight(c, x, gscale) for c in ineq_fs]
+        w_sets = [
+            _auto_weight_set(model, i, x, set_scales[k], gscale) for
+            (k, i) in enumerate(sets_rel)
+        ]
+    end
     η = max(eta0, ctol)
     ω = max(omega0, 1 / ρ^0.1)
     trajectory = Tuple{typeof(x),Real,Real}[]
@@ -2834,6 +3062,7 @@ function optimize!(workspace::AugLagWorkspace)
     y_snap = [copy(v) for v in y]
     λ_snap = [copy(v) for v in λ]
     Y_snap = Y === nothing ? nothing : [copy(m) for m in Y]
+    Msets_snap = deepcopy(Msets)
     ρ_snap = ρ
     b_ineq_snap = copy(b_ineq)
     eqvals_acc = nothing
@@ -2848,7 +3077,9 @@ function optimize!(workspace::AugLagWorkspace)
         xr = _restore_feasible(
             eq_fs, ineq_fs, model, relaxed, submodel0, copy(xanchor), restore_prox
         )
-        vr = norm(_scaled_violation(eq_fs, ineq_fs, sd_rel, model, xr), Inf)
+        vr = norm(
+            _scaled_violation(eq_fs, ineq_fs, sd_rel, sets_rel, model, xr, set_scales), Inf
+        )
         fr = obj(xr)
         ok = isfinite(vr) && isfinite(fr) && all(isfinite, xr)
         vraw = if ok
@@ -2861,6 +3092,8 @@ function optimize!(workspace::AugLagWorkspace)
                 kept_eq=submodel0.eq_constraints.fs,
                 kept_ineq=submodel0.ineq_constraints.fs,
                 kept_sd_idx=kept_sd_idx,
+                sets_rel=sets_rel,
+                set_scales=set_scales,
             )
         else
             Inf
@@ -2881,6 +3114,7 @@ function optimize!(workspace::AugLagWorkspace)
         y_snap = [copy(v) for v in y]
         λ_snap = [copy(v) for v in λ]
         Y_snap = Y === nothing ? nothing : [copy(m) for m in Y]
+        Msets_snap = deepcopy(Msets)
         ρ_snap = ρ
         b_ineq_snap = copy(b_ineq)
         # Subproblem tolerance: fixed, adaptive (tied to the outer
@@ -2940,6 +3174,8 @@ function optimize!(workspace::AugLagWorkspace)
                 kept_eq=submodel0.eq_constraints.fs,
                 kept_ineq=submodel0.ineq_constraints.fs,
                 kept_sd_idx=kept_sd_idx,
+                sets_rel=sets_rel,
+                set_scales=set_scales,
             )
             vraw_cur = _raw_violation(
                 model,
@@ -2950,10 +3186,17 @@ function optimize!(workspace::AugLagWorkspace)
                 kept_eq=submodel0.eq_constraints.fs,
                 kept_ineq=submodel0.ineq_constraints.fs,
                 kept_sd_idx=kept_sd_idx,
+                sets_rel=sets_rel,
+                set_scales=set_scales,
             )
             if vraw_r < vraw_cur
                 x = copy(xr)
-                vnorm = norm(_scaled_violation(eq_fs, ineq_fs, sd_rel, model, x), Inf)
+                vnorm = norm(
+                    _scaled_violation(
+                        eq_fs, ineq_fs, sd_rel, sets_rel, model, x, set_scales
+                    ),
+                    Inf,
+                )
                 fx = obj(x)
                 if lsq_multipliers && !isempty(eq_rel)
                     y = _lsq_multipliers_scaled(scaled_obj, eq_fs, x)
@@ -2968,6 +3211,13 @@ function optimize!(workspace::AugLagWorkspace)
             empty!(vhist)
         end
         sd_terms = _sd_terms(model, sd_rel, ρ, x, Y, penalty)
+        set_terms = _set_terms_closure(
+            model, sets_rel, ρ, x, Msets, penalty, set_scales, w_sets
+        )
+        if !isempty(sets_rel)
+            sd_terms0 = sd_terms
+            sd_terms = z -> sd_terms0(z) + set_terms(z)
+        end
         # the adaptive PBM effective penalty is passed to the objective only
         # in the adaptive mode; otherwise the kernel uses the current
         # penalty ρ·w, matching the multiplier update
@@ -3047,6 +3297,8 @@ function optimize!(workspace::AugLagWorkspace)
                         use_hard_penalty ? no_eq : submodel0.eq_constraints,
                         use_hard_penalty ? no_ineq : submodel0.ineq_constraints,
                         submodel0.sd_constraints,
+                        submodel0.set_constraints,
+                        submodel0.set_variables,
                         [submodel0.box_min; fill(-Float64(elastic_bound), m_eq)],
                         [submodel0.box_max; fill(Float64(elastic_bound), m_eq)],
                         [submodel0.init; zeros(m_eq)],
@@ -3066,6 +3318,8 @@ function optimize!(workspace::AugLagWorkspace)
                         use_hard_penalty ? no_eq : submodel0.eq_constraints,
                         use_hard_penalty ? no_ineq : submodel0.ineq_constraints,
                         submodel0.sd_constraints,
+                        submodel0.set_constraints,
+                        submodel0.set_variables,
                         submodel0.box_min,
                         submodel0.box_max,
                         submodel0.init,
@@ -3077,6 +3331,8 @@ function optimize!(workspace::AugLagWorkspace)
                         use_hard_penalty ? no_eq : submodel0.eq_constraints,
                         use_hard_penalty ? no_ineq : submodel0.ineq_constraints,
                         submodel0.sd_constraints,
+                        submodel0.set_constraints,
+                        submodel0.set_variables,
                         submodel0.box_min,
                         submodel0.box_max,
                         submodel0.init,
@@ -3199,6 +3455,8 @@ function optimize!(workspace::AugLagWorkspace)
         end
         x_new = copy(result_i.minimizer)
         two_level_Y = nothing
+        two_level_Msets = nothing
+        two_level_set_hist = nothing
         if two_level
             # Two-level semi-proximal inner loop (SDPNAL+-style sPADMM for
             # the semidefinite block): alternate the multiplier projection
@@ -3208,9 +3466,33 @@ function optimize!(workspace::AugLagWorkspace)
             x_two = x_new
             τ = Float64(two_level_tau)
             Y_two = Y === nothing ? nothing : [copy(m) for m in Y]
+            Msets_two = deepcopy(Msets)
+            set_hist_two = deepcopy(set_and_hist)
             for _ in 1:two_level_iters
                 _sd_multiplier_update!(model, sd_rel, ρ, x_two, Y_two, penalty)
+                _set_update!(
+                    model,
+                    sets_rel,
+                    ρ,
+                    x_two,
+                    Msets_two,
+                    penalty,
+                    set_scales,
+                    w_sets,
+                    1.0,
+                    options.safeguard,
+                    set_hist_two,
+                    options.anderson_ineq,
+                    options.anderson_depth,
+                )
                 sd_t2 = _sd_terms(model, sd_rel, ρ, x_two, Y_two, penalty)
+                if !isempty(sets_rel)
+                    set_t2 = _set_terms_closure(
+                        model, sets_rel, ρ, x_two, Msets_two, penalty, set_scales, w_sets
+                    )
+                    sd_t2_0 = sd_t2
+                    sd_t2 = z -> sd_t2_0(z) + set_t2(z)
+                end
                 al_two = build_al(sd_t2)
                 # NB: a separate name — assigning to `prox` here would
                 # rebind the outer Float64 proximal parameter and break
@@ -3242,6 +3524,8 @@ function optimize!(workspace::AugLagWorkspace)
             end
             x_new = x_two
             two_level_Y = Y_two
+            two_level_Msets = Msets_two
+            two_level_set_hist = set_hist_two
         end
         # Filter-based outer globalization: backtrack along the subsolver
         # direction until the (objective, violation) pair — the scaled
@@ -3265,7 +3549,8 @@ function optimize!(workspace::AugLagWorkspace)
         # values at the accepted point recover f without re-evaluating
         # anything (Percival's objective recovery, and it also removes the
         # duplicate constraint evaluation of the violation recomputation).
-        can_recover = penalty === :quadratic && !use_elastic && isempty(sd_rel)
+        can_recover =
+            penalty === :quadratic && !use_elastic && isempty(sd_rel) && isempty(sets_rel)
         f_acc = Inf
         φt_acc = Inf
         eqvals_acc = nothing
@@ -3278,6 +3563,9 @@ function optimize!(workspace::AugLagWorkspace)
             vvals = _scaled_violation_from(eqvals, ineqvals)
             for i in sd_rel
                 append!(vvals, _sd_violation(model, i, xt_orig))
+            end
+            for (k, i) in enumerate(sets_rel)
+                append!(vvals, _set_violation(model, i, xt_orig, set_scales[k]))
             end
             φt = norm(vvals, Inf)
             f_xt = if can_recover
@@ -3407,7 +3695,10 @@ function optimize!(workspace::AugLagWorkspace)
             # The iterate did not move (or was reverted): report its actual
             # violation so the outer bookkeeping, the trajectory and the
             # infeasibility test stay truthful.
-            vnorm = norm(_scaled_violation(eq_fs, ineq_fs, sd_rel, model, x), Inf)
+            vnorm = norm(
+                _scaled_violation(eq_fs, ineq_fs, sd_rel, sets_rel, model, x, set_scales),
+                Inf,
+            )
         end
         if !accepted && filter
             # No acceptable step: block the current point in the filter and
@@ -3419,6 +3710,15 @@ function optimize!(workspace::AugLagWorkspace)
         if two_level && accepted && two_level_trial_ok && two_level_Y !== nothing
             for k in eachindex(Y)
                 Y[k] = copy(two_level_Y[k])
+            end
+            if two_level_Msets !== nothing
+                for k in eachindex(Msets)
+                    Msets[k] = two_level_Msets[k]
+                end
+                for k in eachindex(set_and_hist)
+                    set_and_hist[k] = two_level_set_hist[k]
+                end
+                Msets_snap = deepcopy(Msets)
             end
             # the KKT effective-multiplier convention uses the subproblem
             # base multipliers: after the accepted two-level inner loop that
@@ -3443,6 +3743,7 @@ function optimize!(workspace::AugLagWorkspace)
         ρ_before = ρ
         w_eq_before = copy(w_eq)
         w_ineq_before = copy(w_ineq)
+        w_sets_before = copy(w_sets)
         # Transactional outer update: multipliers are only updated from an
         # accepted (or successfully restored) iterate; a rejected trial
         # escalates the penalty from the current point instead.
@@ -3651,6 +3952,21 @@ function optimize!(workspace::AugLagWorkspace)
             # scalar updates above (the spectral ρ change below applies to
             # the NEXT outer iteration)
             _sd_multiplier_update!(model, sd_rel, ρ, x, Y, penalty)
+            _set_update!(
+                model,
+                sets_rel,
+                ρ,
+                x,
+                Msets,
+                penalty,
+                set_scales,
+                w_sets,
+                θ_mult,
+                options.safeguard,
+                set_and_hist,
+                options.anderson_ineq,
+                options.anderson_depth,
+            )
             if spectral_rho && !use_elastic && (!isempty(eq_rel) || !isempty(ineq_rel))
                 # Spectral (Barzilai-Borwein) penalty update on the dual map
                 # (Xu-Figueiredo-Goldstein style, ADMM-flavored): the dual
@@ -3709,8 +4025,24 @@ function optimize!(workspace::AugLagWorkspace)
         else
             # Selective penalty update: escalate only the most-violated
             # constraint groups instead of the global penalty.
+            w_max = Float64(options.rho_max) / ρ
             ρ, η, ω = _escalate_penalty!(
-                ρ, η, ω, w_eq, w_ineq, options, eq_rel, ineq_rel, eq_fs, ineq_fs, x
+                ρ,
+                η,
+                ω,
+                w_eq,
+                w_ineq,
+                w_sets,
+                w_max,
+                options,
+                eq_rel,
+                ineq_rel,
+                sets_rel,
+                eq_fs,
+                ineq_fs,
+                model,
+                set_scales,
+                x,
             )
         end
         vprev = vnorm
@@ -3738,7 +4070,8 @@ function optimize!(workspace::AugLagWorkspace)
                 qn_outer_reset === :always ||
                 ρ != ρ_before ||
                 w_eq != w_eq_before ||
-                w_ineq != w_ineq_before
+                w_ineq != w_ineq_before ||
+                w_sets != w_sets_before
             )
             # drop the stale secant history of the previous outer AL
             # objective (penalty/multiplier/weight changes alter its Hessian)
@@ -3807,6 +4140,11 @@ function optimize!(workspace::AugLagWorkspace)
                 end,
                 eqvals=eqvals_acc,
                 ineqvals=ineqvals_acc,
+                sets_rel=sets_rel,
+                Msets=Msets_snap,
+                set_scales=set_scales,
+                w_sets=w_sets,
+                kept_sets=submodel0.set_constraints.fs,
             )
         else
             nothing
@@ -3885,6 +4223,8 @@ function optimize!(workspace::AugLagWorkspace)
         kept_eq=submodel0.eq_constraints.fs,
         kept_ineq=submodel0.ineq_constraints.fs,
         kept_sd_idx=kept_sd_idx,
+        sets_rel=sets_rel,
+        set_scales=set_scales,
     )
     use_rest = x_rest !== nothing && vraw_rest < vraw_final
     reported_x = use_rest ? x_rest : x
@@ -3928,6 +4268,11 @@ function optimize!(workspace::AugLagWorkspace)
             else
                 nothing
             end,
+            sets_rel=sets_rel,
+            Msets=Msets_snap,
+            set_scales=set_scales,
+            w_sets=w_sets,
+            kept_sets=submodel0.set_constraints.fs,
         )
     else
         _kkt_residuals(
@@ -3959,6 +4304,11 @@ function optimize!(workspace::AugLagWorkspace)
             end,
             eqvals=eqvals_acc,
             ineqvals=ineqvals_acc,
+            sets_rel=sets_rel,
+            Msets=Msets_snap,
+            set_scales=set_scales,
+            w_sets=w_sets,
+            kept_sets=submodel0.set_constraints.fs,
         )
     end
     # When a restoration point different from the main-phase iterate is
@@ -4019,6 +4369,8 @@ function optimize!(workspace::AugLagWorkspace)
         eq_rel=copy(eq_rel),
         ineq_rel=copy(ineq_rel),
         sd_rel=copy(sd_rel),
+        sets_rel=copy(sets_rel),
+        nsets=length(sets_rel),
         elastic=use_elastic,
         x=copy(reported_x),
         y=[copy(yk) for yk in y],
@@ -4031,6 +4383,7 @@ function optimize!(workspace::AugLagWorkspace)
         h0=h0,
         w_eq=copy(w_eq),
         w_ineq=copy(w_ineq),
+        w_sets=copy(w_sets),
         ρ=ρ,
         η=η,
         ω=ω,
@@ -4083,6 +4436,7 @@ end
 
 function _lsq_multipliers_scaled(obj, eq_fs, x)
     _, ∇f = NonconvexCore.value_gradient(obj, x)
+    ∇f === nothing && (∇f = zeros(length(x)))
     ∇f = copy(∇f)
     y = Vector{Vector{Float64}}()
     ε = sqrt(eps(Float64)) * (1 + norm(x))

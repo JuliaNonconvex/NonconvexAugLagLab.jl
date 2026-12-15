@@ -692,14 +692,44 @@ end
     # weight grows and rho stays.
     w_eq = [1.0]
     ρ, η, ω = NonconvexAugLagLab._escalate_penalty!(
-        10.0, 0.5, 1.0, w_eq, Float64[], opts, [1], Int[], eq_fs, ineq_fs, [5.0]
+        10.0,
+        0.5,
+        1.0,
+        w_eq,
+        Float64[],
+        Float64[],
+        1000.0,
+        opts,
+        [1],
+        Int[],
+        Int[],
+        eq_fs,
+        ineq_fs,
+        nothing,
+        Float64[],
+        [5.0],
     )
     @test w_eq[1] == 10.0
     @test ρ == 10.0
     # global escalation: the weight is at the cap (rho_max/ρ = 1000) -> rho
     # grows and the tolerances reset.
     ρ2, η2, ω2 = NonconvexAugLagLab._escalate_penalty!(
-        10.0, 0.5, 1.0, [1000.0], Float64[], opts, [1], Int[], eq_fs, ineq_fs, [5.0]
+        10.0,
+        0.5,
+        1.0,
+        [1000.0],
+        Float64[],
+        Float64[],
+        1000.0,
+        opts,
+        [1],
+        Int[],
+        Int[],
+        eq_fs,
+        ineq_fs,
+        nothing,
+        Float64[],
+        [5.0],
     )
     @test ρ2 == 100.0
     # the default schedule is :bm (full 1/ρ reset)
@@ -716,7 +746,22 @@ end
         outer_schedule=:default,
     )
     ρ3, η3, ω3 = NonconvexAugLagLab._escalate_penalty!(
-        10.0, 0.5, 1.0, [1000.0], Float64[], opts_def, [1], Int[], eq_fs, ineq_fs, [5.0]
+        10.0,
+        0.5,
+        1.0,
+        [1000.0],
+        Float64[],
+        Float64[],
+        1000.0,
+        opts_def,
+        [1],
+        Int[],
+        Int[],
+        eq_fs,
+        ineq_fs,
+        nothing,
+        Float64[],
+        [5.0],
     )
     @test η3 == max(opts_def.eta0 / ρ3^0.9, opts_def.ctol)
     @test ω3 == max(1 / ρ3^0.1, sqrt(eps(Float64)))
@@ -725,7 +770,22 @@ end
     # weights are re-capped so ρ·w never exceeds rho_max.
     w4 = [10.0]
     ρ4, η4, ω4 = NonconvexAugLagLab._escalate_penalty!(
-        1.0e3, 0.5, 1.0, w4, Float64[], opts, [1], Int[], eq_fs, ineq_fs, [5.0]
+        1.0e3,
+        0.5,
+        1.0,
+        w4,
+        Float64[],
+        Float64[],
+        10.0,
+        opts,
+        [1],
+        Int[],
+        Int[],
+        eq_fs,
+        ineq_fs,
+        nothing,
+        Float64[],
+        [5.0],
     )
     @test ρ4 == 1.0e4
     @test ρ4 * w4[1] <= 1.0e4 + 1e-9
@@ -1198,7 +1258,7 @@ end
     add_eq_constraint!(m, x -> x[1] + x[2] - 1; flags=[:second_order])
     add_ineq_constraint!(m, x -> x[1] - 0.5)
     vm, _, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
-    eq_rel, ineq_rel, _, _ = NAL._subproblem(vm, NAL.RelaxConstraintSelection(), nothing)
+    eq_rel, ineq_rel, _, _, _ = NAL._subproblem(vm, NAL.RelaxConstraintSelection(), nothing)
     so_eq, so_ineq = NAL._second_order_flags(
         NAL.SecondOrderSelection(eq=false, ineq=false, labels=[:second_order]),
         vm,
@@ -1470,7 +1530,7 @@ end
     add_ineq_constraint!(m, x -> [x[1] - 0.9], [0.0])
     vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
     sel = RelaxConstraintSelection(sd=false)
-    eq_rel, ineq_rel, sd_rel, sub0 = NAL._subproblem(vm, sel, nothing)
+    eq_rel, ineq_rel, sd_rel, _, sub0 = NAL._subproblem(vm, sel, nothing)
     xstar = [0.5, 0.5]
     # multipliers in scaled units: scaling = true → scales per group
     scales = [1.0, 1.0]  # gradient norms of x1+x2 and x1 are ≥ 1 → capped at... use raw check below
@@ -1769,7 +1829,7 @@ end
     add_ineq_constraint!(m, x -> [x[1] - 0.9], [0.0])
     vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
     sel = RelaxConstraintSelection(sd=false)
-    eq_rel, ineq_rel, sd_rel, sub0 = NAL._subproblem(vm, sel, nothing)
+    eq_rel, ineq_rel, sd_rel, _, sub0 = NAL._subproblem(vm, sel, nothing)
     # box violation is detected by the residual evaluator
     kkt = NAL._kkt_residuals(
         vm,
@@ -1804,7 +1864,7 @@ end
     add_ineq_constraint!(m2, x -> 2.0 - x[2])
     vm2, _, _ = NonconvexCore.tovecmodel(m2, [0.0, 0.0])
     sel2 = RelaxConstraintSelection(eq=true, ineq=[1], sd=false)
-    eq2, ineq2, sd2, sub2 = NAL._subproblem(vm2, sel2, nothing)
+    eq2, ineq2, sd2, _, sub2 = NAL._subproblem(vm2, sel2, nothing)
     @test length(sub2.ineq_constraints.fs) == 1
     x2 = [0.5, 0.5]
     v_with_kept = NAL._raw_violation(
@@ -2038,7 +2098,7 @@ end
     add_ineq_constraint!(m, x -> x[1] - 2.0 - 5e-7)
     vm, x0, _ = NonconvexCore.tovecmodel(m, [2.0])
     sel = RelaxConstraintSelection(eq=false, sd=false)
-    eq_rel, ineq_rel, sd_rel, _ = NAL._subproblem(vm, sel, nothing)
+    eq_rel, ineq_rel, sd_rel, _, _ = NAL._subproblem(vm, sel, nothing)
     eq_fs = Function[]
     ineq_fs = [z -> NAL._vecval(vm.ineq_constraints.fs[1](z))]
     λ = [[0.5]]
