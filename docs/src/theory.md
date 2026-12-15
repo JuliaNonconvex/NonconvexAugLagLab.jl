@@ -20,9 +20,18 @@ Rockafellar's interpretation: the ALM is the **proximal point method on the
 dual function**, which is why it converges under far weaker assumptions
 than the pure penalty method — the penalty $\rho$ no longer needs to tend
 to infinity, and a constant, large-enough $\rho$ suffices for local
-convergence. Inequality constraints enter through the max-form
-$g(x) \le 0 \leadsto \lambda^\top \max(g,0) + \frac{\rho}{2}\lVert\max(g,0)\rVert^2$
-with the update $\lambda^{k+1} = \max(0, \lambda^k + \rho_k g(x^{k+1}))$.
+convergence. Inequality constraints enter through the shifted
+Powell–Hestenes–Rockafellar (PHR) form
+$\psi(g;\lambda,\rho) = \frac{\lVert\max(0, \lambda + \rho g)\rVert^2 - \lVert\lambda\rVert^2}{2\rho}$
+with the update $\lambda^{k+1} = \max(0, \lambda^k + \rho_k g(x^{k+1}))$:
+the term's gradient with respect to $g$ *is* the projected multiplier
+estimate $\max(0, \lambda + \rho g)$, so the subproblem the inner solver
+minimizes and the multiplier update that follows it are mutually
+consistent. The kernel is $C^1$ and its activity set is
+$\lbrace \lambda + \rho g > 0 \rbrace$ — an inequality can be kernel-active
+while strictly feasible ($g \le 0$), unlike the classical
+$\lambda^\top g^+ + \tfrac{\rho}{2}\lVert g^+\rVert^2$ whose derivative is
+zero on the strictly feasible side and kinks at $g = 0$ when $\lambda > 0$.
 
 ## The practical ALM of Birgin–Martínez
 
@@ -44,7 +53,17 @@ with the update $\lambda^{k+1} = \max(0, \lambda^k + \rho_k g(x^{k+1}))$.
   multiplier update is small and feasibility improved, the penalty is
   allowed to *decrease*, keeping the subproblems tractable.
 - **Infeasibility detection.** If the penalty reaches its cap while the
-  violation stagnates, the algorithm stops rather than looping forever.
+  violation stagnates at a bound-projected stationary point of the
+  violation measure, the algorithm stops and reports
+  `:infeasible_stationary` — for nonconvex constraints this is only
+  first-order stationarity of the violation (it can hold at a local
+  maximum or saddle of the violation, e.g. $c(x) = x^2 - 1$ at $x = 0$),
+  *not* a feasibility certificate.
+- **Complete KKT stopping** (`stop_kkt = true`, the default): once the
+  violation passes `ctol`, the full primal-dual residuals of the original
+  model — projected stationarity with the effective multiplier estimates,
+  scalar and cone complementarity, and kept-hard feasibility — must also
+  pass `kkt_tol`; the residuals are reported in scaled and original units.
 - **Least-squares warm start** (`lsq_multipliers`): the first multipliers
   solve $\min_\lambda \lVert \nabla f(x^0) + J(x^0)^\top \lambda \rVert^2$,
   a far better estimate than zero for equality-constrained problems.
@@ -97,14 +116,21 @@ well-behaved groups' subproblems well-conditioned while the offender is
 penalized harder — the per-group generalization of the Birgin–Martínez
 feasibility-driven update.
 
-### Fletcher–Leyffer filter
+### Objective/violation filter
 
-The outer loop is globalized by a **filter**, not a merit function: a
-candidate step is rejected only if a previous iterate dominates it in
-*both* the AL merit and the constraint violation. This avoids the classic
-failure where a single scalar merit value misweights feasibility against
-optimality and rejects perfectly good steps (Fletcher–Leyffer 2002). The
-filter is reset when the penalty changes scale.
+The outer loop is globalized by an objective/violation **filter**, not a
+merit function: a candidate step is accepted unless a previous iterate
+dominates it in *both* the scaled objective and the scaled violation —
+with additive objective margins (so negative objectives and large offsets
+cannot reverse the logic) and multiplicative margins on the nonnegative
+violation. Acceptance is transactional: a rejected trial is discarded
+outright, the current point is blocked in the filter and the penalty
+escalates from there; a step whose objective does not decrease enough
+blocks its departure point (Ipopt-style filter augmentation). This avoids
+the classic failure where a single scalar merit value misweights
+feasibility against optimality and rejects perfectly good steps
+(Fletcher–Leyffer 2002). The filter stores state-independent pairs, so no
+reset is needed when the penalty changes scale.
 
 ### Anderson acceleration on the multiplier map (depth 2)
 
@@ -122,11 +148,11 @@ typically halves the outer count. The depth (2) and weight clamping
 The built-in sub-solver keeps *one* L-BFGS history across the whole outer
 loop (`reset = false`): the sequence of subproblems is a homotopy in
 $\rho$, so the secant pairs of the previous subproblem are excellent
-curvature for the next one. The two-loop base operator is $H_0 = I$
-(the default, re-measured on 0.2.5: slightly better TopOpt objective and
-PGLib case5 feasibility than the diagonal scaling); the **penalty-scaled
-diagonal** $H_0 = (1+\rho)^{-1} I$ remains available as `h0 = :penalty`
-and keeps the first CG steps of each subproblem on the penalty's scale. The memory is a deliberate default of 50. Measured on the
+curvature for the next one. The two-loop base operator (applied in inverse
+form at the bottom of the recursion) is $H_0^{-1} = (1+\rho)^{-1} I$ with the
+default `h0 = :penalty`: the base Hessian scales like the penalty
+($H_0 = (1+\rho) I$), keeping the first steps of each subproblem on the
+penalty's scale; `h0 = :identity` keeps the unscaled $H_0^{-1} = I$. The memory is a deliberate default of 50. Measured on the
 released 0.2.5 code: a small memory (5) is comparable but never better; a
 larger memory (100) leaves the TopOpt stress design essentially unchanged
 (+0.7% objective, +47% time) but materially improves equality-heavy
@@ -144,7 +170,7 @@ when they succeed, $\tau$ shrinks back toward the secant curvature. A
 projected gradient no longer decreases) and restarts it with a relaxed
 tolerance rather than burning the outer budget on a dead solve.
 
-### TRON inner solver (`linesearch = :tron`, *opt-in*)
+### TRON inner solver (`globalization = :tron`, *opt-in*)
 
 As an alternative to the Steihaug–Toint trust-region step, the subproblem
 $\min_{l \le x \le u,\; \lVert d\rVert \le \Delta} g^\top d + \frac12 d^\top B d$
@@ -186,27 +212,34 @@ lighter objective but slightly violate the stress limit.
 ## The penalty-barrier-multiplier method (PBM)
 
 The classical ALM treats violations quadratically. The PBM of Ben-Tal &
-Zibulevsky (used by PENNON) replaces the inequality term with a shifted
-logarithmic barrier:
+Zibulevsky (used by PENNON) replaces the inequality term with a
+quadratic-log penalty/barrier kernel matching the PHR quadratic across the
+feasible/infeasible switch. With the package convention $g_i \le 0$
+feasible and penalty $r_i = \rho w_i$:
 
-$$F(x, u, c) = f(x) + \sum_i c_i \log\!\left(1 + \frac{u_i g_i(x)}{c_i}\right), \qquad
-\frac{u_i g_i(x)}{c_i} > -1,$$
+$$\phi_F(g; u, r) = -\frac{u^2}{r}\log\!\left(1 - \frac{r g}{u}\right)
+\quad (g \le 0,\ u > 0),\qquad
+\phi_I(g; u, r) = \frac{\max(0, u + r g)^2 - u^2}{2r}
+\quad (g > 0).$$
 
-with the multiplier update $u_i^{k+1} = u_i^k \,/\, (1 + u_i^k g_i(x^k)/c_i)$
-and a penalty increase when progress stalls. Stationarity of the
-subproblem gives $\nabla f + \sum_i \frac{u_i}{1 + u_i g_i / c_i} \nabla g_i = 0$,
-so the effective multiplier is $\lambda_i = u_i/(1 + u_i g_i/c_i)$ — the
-fixed point of the update is exactly the KKT complementarity, and on the
-feasible side ($g_i < 0$) the multipliers *grow*, sharpening the barrier
-near the boundary. Re-measured on the released 0.2.5 code the PBM mode is
-*not* suited to the TopOpt local-stress benchmark: it converges to a
-near-solid, stress-inactive design (objective +0.52 vs −0.24 for the
-classical quadratic mode) and is worse on PGLib case5 (gap 0.15 vs 0.10).
-The classical quadratic mode (`penalty = :quadratic`) remains the default;
-the PBM/mixed modes are options for their barrier-type niche. In [`AugLagAlg`](@ref) the PBM term applies on the
-feasible side while the infeasible side falls back to the classical
-quadratic term — the standard globalization of the barrier domain
-(`penalty = :pbm`, or `:mixed` for quadratic semidefinite terms).
+The feasible branch has derivative $u/(1 - r g/u)$ and second derivative
+$r/(1-rg/u)^2$; at $g=0$ value, first and second derivatives match the
+PHR branch for active $u>0$ (a $C^2$ join). The multiplier update
+$u_i^{k+1} = u_i^k/(1 - r_i g_i/u_i)$ (PHR on the infeasible side)
+therefore uses exactly the kernel derivative, and the effective multiplier
+decreases quadratically on strictly feasible rows toward zero — no
+clipping or active-set pruning heuristic is needed, and the kernel is
+defined for all $g$ without a singularity on the feasible side. (For an
+inactive multiplier $u=0$ the feasible branch is identically zero while the
+infeasible PHR branch has curvature $r$; the second derivative therefore
+jumps at $g=0$, as in the PHR active-set kink.) Re-measured
+on the released 0.2.5 code the PBM mode is *not* suited to the TopOpt
+local-stress benchmark: it converges to a near-solid, stress-inactive
+design (objective +0.52 vs −0.24 for the classical quadratic mode) and is
+worse on PGLib case5 (gap 0.15 vs 0.10). The classical quadratic mode
+(`penalty = :quadratic`) remains the default; the PBM/mixed modes are
+options for their barrier-type niche (`penalty = :pbm`, or `:mixed` for
+quadratic equalities).
 
 ## Projected ALM for semidefinite constraints
 

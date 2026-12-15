@@ -223,10 +223,14 @@ end
         m, QuasiNewtonAlg(StructuredBFGSApprox(spdiagm(ones(2))); max_iter=500), [0.0, 0.0]
     )
     @test norm(r.minimizer - [1.0, 2.0]) < 1e-2
-    # StructuredBFGSApprox rejects form=:inverse on update (with a nonzero
-    # structural matrix so the curvature guards pass and the form check fires).
-    Hbad = StructuredBFGSApprox(spdiagm([1.0, 1.0]); form=:inverse)
-    @test_throws ArgumentError NonconvexAugLagLab.update!(Hbad, [1.0, 0.0], [1.0, 0.0])
+    # StructuredBFGSApprox rejects form=:inverse at construction.
+    @test_throws ArgumentError StructuredBFGSApprox(spdiagm([1.0, 1.0]); form=:inverse)
+    # a dense Matrix container applies the full dense BFGS update (no
+    # sparsity pattern is assumed from its zero entries)
+    Hdense = StructuredBFGSApprox(zeros(2, 2))
+    NonconvexAugLagLab.init!(Hdense, 2, nothing)
+    NonconvexAugLagLab.update!(Hdense, [1.0, 0.0], [2.0, 0.5])
+    @test Hdense.B[1, 2] != 0.0
     # DenseBFGSApprox with a factorized direct Hessian.
     r = optimize(
         m, QuasiNewtonAlg(DenseBFGSApprox(form=:hessian); max_iter=500), [0.0, 0.0]
@@ -323,8 +327,12 @@ end
             [0.5, 0.5],
         )
         @test r.minimizer ≈ [1.0, 1.0] atol = 1e-6
-        # the reported KKT residual is the projected-gradient norm
-        @test r.tol.kkt < 1e-6
+        # the reported KKT residual is the projected-gradient norm and the
+        # result carries a populated convergence snapshot
+        @test r.tol.kkt == 1e-8
+        @test r.convstate !== nothing
+        @test r.convstate.kkt_residual < 1e-6
+        @test r.convstate.kkt_converged
         # iterations left on the table: the solver stopped before the budget
         @test r.iter < 50
     end
@@ -616,4 +624,246 @@ end
     )
     @test status2 == "stationary point found"
     @test dot([1.0, 0.5], s2) < 0
+end
+
+@testitem "QuasiNewtonAlg: preconditioned Steihaug step length" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # a diagonal preconditioner M = 2I as an AbstractHessianApprox with
+    # solve! = M⁻¹ g: with B = I the preconditioned CG must take the exact
+    # step d = -g in one iteration (α = (z'r)/(p'Bp) = zr/pBp, not r'r/pBp)
+    struct HalfApprox <: AbstractHessianApprox end
+    NAL.solve!(d, ::HalfApprox, g) = (d.=g ./ 2; d)
+    H = NAL.LBFGSApprox(5)
+    NAL.init!(H, 2, zeros(2))
+    d, _ = NAL._steihaug(H, [1.0, 2.0], 100.0, 0.0, HalfApprox(), nothing, nothing)
+    @test d ≈ [-1.0, -2.0]
+end
+
+@testitem "QuasiNewtonAlg: L-SR1 zero update and dense BFGS failed Cholesky" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    S = LimitedMemorySR1Approx(5)
+    NAL.init!(S, 2, zeros(2))
+    NAL.update!(S, [1.0, 0.0], [1.0, 0.0])   # u = y - B0 s = 0 → rejected
+    @test isempty(S.α)
+    Hv = zeros(2)
+    NAL.apply!(Hv, S, [1.0, 0.0])
+    @test all(isfinite, Hv)
+    # a valid pair still updates
+    NAL.update!(S, [1.0, 0.0], [2.0, 0.0])
+    @test length(S.α) == 1
+    @test NAL.apply!(zeros(2), S, [1.0, 0.0]) ≈ [2.0, 0.0]
+    # DenseBFGS form=:hessian: an indefinite matrix falls back to the
+    # gradient direction instead of garbage from a failed Cholesky
+    D = DenseBFGSApprox(form=:hessian)
+    NAL.init!(D, 2, zeros(2))
+    D.H = [-2.0 0.0; 0.0 1.0]
+    d = zeros(2)
+    NAL.solve!(d, D, [1.0, 1.0])
+    @test d == [1.0, 1.0]
+    # unknown forms are rejected at construction
+    @test_throws ArgumentError DenseBFGSApprox(form=:bogus)
+end
+
+@testitem "QuasiNewtonAlg: TRON refreshes exact-Hessian models" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    m = Model(x -> sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    approx = NewtonTRApprox()
+    r = optimize(m, QuasiNewtonAlg(approx; globalization=:tron, max_iter=5), [0.5, 0.5])
+    @test norm(r.minimizer) < 1e-8
+    @test r.iter == 1
+    @test approx.H ≈ [2.0 0.0; 0.0 2.0]
+end
+
+@testitem "QuasiNewtonAlg: strong Wolfe line search" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    f = x -> x[1]^4
+    g = x -> [4 * x[1]^3]
+    x = [1.0]
+    d = [-2.0]
+    fx = f(x)
+    gx = g(x)
+    dg = dot(gx, d)
+    α, fnew, gnew = NAL._wolfe_linesearch(f, g, x, d, fx, gx)
+    @test 0 < α
+    @test fnew <= fx + 1e-4 * α * dg          # Armijo condition
+    gxnew = gnew === nothing ? g(x .+ α .* d) : gnew
+    @test abs(dot(gxnew, d)) <= 0.9 * abs(dg)  # strong curvature condition
+    # end-to-end :wolfe globalization converges on Rosenbrock
+    m = Model(x -> (1 - x[1])^2 + 100 * (x[2] - x[1]^2)^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    rw = optimize(m, QuasiNewtonAlg(; globalization=:wolfe, max_iter=200), [-1.2, 1.0])
+    @test norm(rw.minimizer - [1.0, 1.0]) < 1e-3
+    # :wolfe and :backtracking are distinct algorithms (different paths on
+    # a problem where the greedy Armijo step overshoots the Wolfe bracket)
+    rb = optimize(
+        m, QuasiNewtonAlg(; globalization=:backtracking, max_iter=200), [-1.2, 1.0]
+    )
+    @test rw.iter != rb.iter || rw.minimizer != rb.minimizer
+end
+
+@testitem "QuasiNewtonAlg: result fields track convergence and evaluations" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    m = Model(x -> (1 - x[1])^2 + 100 * (x[2] - x[1]^2)^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    r_cut = optimize(m, QuasiNewtonAlg(; max_iter=2, tol=1e-30), [-1.2, 1.0])
+    @test r_cut.maxiter_reached
+    @test r_cut.fcalls > 0
+    r_ok = optimize(m, QuasiNewtonAlg(; max_iter=500), [-1.2, 1.0])
+    @test !r_ok.maxiter_reached
+    @test r_ok.fcalls > r_ok.iter   # fcalls counts objective evaluations
+end
+
+@testitem "QuasiNewtonAlg: driver validation and curvature/globalization guards" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra, SparseArrays
+    const NAL = NonconvexAugLagLab
+    @test_throws ArgumentError QuasiNewtonAlg(; delta0=0.0)
+    @test_throws ArgumentError QuasiNewtonAlg(; max_iter=-1)
+    @test_throws ArgumentError QuasiNewtonAlg(; tol=-1.0)
+    m = Model(x -> sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    # curvature models without a usable inverse solve require a trust region
+    @test_throws ArgumentError optimize(
+        m, QuasiNewtonAlg(NewtonTRApprox(); globalization=:backtracking), [1.0, 1.0]
+    )
+    @test_throws ArgumentError optimize(
+        m, QuasiNewtonAlg(NAL.FDGradHessianApprox(x -> zeros(2)); max_iter=1), [1.0, 1.0]
+    )
+    comp = NAL.CompositeHessianApprox(LBFGSApprox(5), x -> ())
+    @test_throws ArgumentError optimize(
+        m, QuasiNewtonAlg(comp; globalization=:backtracking), [1.0, 1.0]
+    )
+    # warm-start initialization checks for the dense/structured models
+    d = DenseBFGSApprox(form=:inverse)
+    @test !NAL._initialized(d, 2)
+    NAL.init!(d, 2, nothing)
+    @test NAL._initialized(d, 2)
+    @test !NAL._initialized(d, 3)
+    sB = StructuredBFGSApprox(spdiagm(ones(2)))
+    NAL.init!(sB, 2, nothing)
+    @test NAL._initialized(sB, 2)
+    # a bound-projected stationary point returns the zero Cauchy step
+    # without any Hessian-vector product
+    calls = Ref(0)
+    Hv = v -> (calls[] += 1; copy(v))
+    αc, sc = NAL._tron_cauchy([0.0], [1.0], Hv, 10.0, 1.0, [0.0], [1.0])
+    @test sc == [0.0]
+    @test calls[] == 0
+    # an already stationary start exits immediately (iter = 0)
+    m2 = Model(x -> sum(x .^ 2))
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    r0 = optimize(m2, QuasiNewtonAlg(; max_iter=10), [0.0, 0.0])
+    @test r0.iter == 0
+    @test r0.tol.kkt == 1e-6
+    @test r0.convstate !== nothing
+    @test r0.convstate.kkt_residual < 1e-8
+    @test r0.convstate.kkt_converged
+    # an out-of-box start is projected into the box
+    m3 = Model(x -> (x[1] - 1.0)^2)
+    addvar!(m3, [0.0], [0.5])
+    r3 = optimize(m3, QuasiNewtonAlg(; max_iter=50), [-3.0])
+    @test r3.minimizer ≈ [0.5] atol = 1e-5
+end
+
+@testitem "QuasiNewtonAlg: small-gradient trust-region steps are not truncated" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    # A scale-small objective has a gradient below 1e-7: the Steihaug CG must
+    # not treat that as a zero residual (the old absolute 1e-14 floor on
+    # ‖r‖² returned a zero step regardless of the requested tolerance)
+    m = Model(x -> 1e-8 * sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    r = optimize(
+        m, QuasiNewtonAlg(; tol=1e-12, max_iter=100, globalization=:trustregion), [1.0, 1.0]
+    )
+    @test norm(r.minimizer) < 1e-3
+    @test r.tol.kkt == 1e-12
+    @test r.convstate.kkt_residual < 1e-11
+    # large objective offsets are handled by the trust-region subproblem too
+    m2 = Model(x -> -1e6 + (x[1] - 1.0)^2 + (x[2] - 2.0)^2)
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m2, x -> x[1] + x[2] - 1)
+    r2 = optimize(m2, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(; max_iter=200))
+    @test r2.status == :kkt_converged
+    @test norm(r2.minimizer - [0.0, 1.0]) < 1e-3
+end
+
+@testitem "QuasiNewtonAlg: cache validation, TRON radius/status and convstate" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra, SparseArrays
+    const NAL = NonconvexAugLagLab
+    # Direct user mutation of the dense BFGS matrix invalidates the cached
+    # factorization (no stale solves).
+    Hinv = DenseBFGSApprox(form=:inverse)
+    NAL.init!(Hinv, 2, zeros(2))
+    bv = zeros(2)
+    NAL.apply!(bv, Hinv, [1.0, 1.0])
+    @test bv ≈ [1.0, 1.0]
+    Hinv.H .= 2.0 .* Matrix(I, 2, 2)
+    NAL.apply!(bv, Hinv, [1.0, 1.0])
+    @test bv ≈ [0.5, 0.5]
+    Hh = DenseBFGSApprox(form=:hessian)
+    NAL.init!(Hh, 2, zeros(2))
+    dh = zeros(2)
+    NAL.solve!(dh, Hh, [1.0, 2.0])
+    Hh.H .= 2.0 .* Matrix(I, 2, 2)
+    NAL.solve!(dh, Hh, [1.0, 2.0])
+    @test dh ≈ [0.5, 1.0]
+    # Structured BFGS cache validation too
+    B = spdiagm(ones(2))
+    Hs = StructuredBFGSApprox(B)
+    NAL.init!(Hs, 2, zeros(2))
+    NAL.solve!(dh, Hs, [1.0, 2.0])
+    Hs.B .= 2.0 .* spdiagm(ones(2))
+    NAL.solve!(dh, Hs, [1.0, 2.0])
+    @test dh ≈ [0.5, 1.0]
+    # Reduced CG accounts for the existing Cauchy step: with s0 = 0.8 and
+    # Δ = 1 the boundary step is w = 0.2 (‖s0 + w‖ = 1), not w = 1.
+    w, st = NAL._reduced_cg([true], v -> v, [-1.0], 1.0, 0.1; s0=[0.8])
+    @test st == :boundary
+    @test w ≈ [0.2] atol = 1e-12
+    # Cauchy small-step status is reported through the status keyword
+    cstat = Ref(:success)
+    NAL._tron_cauchy([0.0], [1.0], v -> v, 0.0, 1.0, [-10.0], [10.0]; status=cstat)
+    @test cstat[] == :small_step
+    # GenericResult carries the convergence state and tol is a Tolerance
+    m = Model(x -> (x[1] - 1.0)^2)
+    addvar!(m, [-5.0], [5.0])
+    r = optimize(m, QuasiNewtonAlg(; tol=1e-7), [0.0])
+    @test r.convstate !== nothing
+    @test r.convstate.kkt_converged
+    @test r.convstate.kkt_residual < 1e-7
+    @test r.tol.kkt == 1e-7
+end
+
+@testitem "QuasiNewtonAlg: TRON rejects non-finite trials" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    # The objective is NaN beyond x = 0.5; the first TRON trial can land
+    # outside the finite domain. The solver must reject/shrink instead of
+    # poisoning the trust-region radius with NaNs.
+    m = Model(x -> x[1] >= 0.5 ? NaN : (x[1] - 1.0)^2)
+    addvar!(m, [-5.0], [5.0])
+    r = optimize(
+        m, QuasiNewtonAlg(NewtonTRApprox(); globalization=:tron, max_iter=100), [0.0]
+    )
+    @test all(isfinite, r.minimizer)
+    @test isfinite(r.minimum)
+    @test r.convstate !== nothing
+    @test isfinite(r.convstate.kkt_residual)
+    # A curvature model producing NaN must not produce a NaN iterate/result
+    struct NaNCurvatureApprox <: AbstractHessianApprox end
+    NonconvexAugLagLab.init!(H::NaNCurvatureApprox, n, x0) = H
+    NonconvexAugLagLab.apply!(Hv, ::NaNCurvatureApprox, v) = fill!(Hv, NaN)
+    NonconvexAugLagLab.solve!(d, ::NaNCurvatureApprox, g) = fill!(d, NaN)
+    NonconvexAugLagLab.update!(::NaNCurvatureApprox, s, y) = nothing
+    m2 = Model(x -> sum(x .^ 2))
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    r2 = optimize(
+        m2,
+        QuasiNewtonAlg(NaNCurvatureApprox(); globalization=:tron, max_iter=5),
+        [1.0, 1.0],
+    )
+    @test all(isfinite, r2.minimizer)
+    @test isfinite(r2.minimum)
 end

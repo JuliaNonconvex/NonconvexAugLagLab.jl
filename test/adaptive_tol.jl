@@ -71,6 +71,7 @@ end
     using Test, NonconvexCore, NonconvexAugLagLab
     using NonconvexMMA: NonconvexMMA
     using NonconvexNLopt: NonconvexNLopt
+    using NonconvexIpopt: NonconvexIpopt
     const NAL = NonconvexAugLagLab
 
     mma = NonconvexMMA.MMAOptions(maxiter=12)
@@ -84,7 +85,19 @@ end
     b = NAL._set_sub_tol(nothing, nl, 2e-3)
     @test b.nt.ftol_abs == 2e-3
     @test b.nt.xtol_abs == 2e-3
-    @test b.nt.ftol_rel == 0.5
+    # the relative stopping criteria are zeroed so the schedule actually
+    # controls the subproblem termination (NLopt stops on ANY criterion)
+    @test b.nt.ftol_rel == 0.0
+    @test b.nt.xtol_rel == 0.0
+    # external sub-solvers without explicit sub_options also get the
+    # scheduled tolerance through a default options object
+    ip = NAL._set_sub_tol(NonconvexIpopt.IpoptAlg(), nothing, 3e-4)
+    @test ip.nt.tol == 3e-4
+    mma0 = NAL._set_sub_tol(NonconvexMMA.MMA87(), nothing, 4e-5)
+    @test mma0.tol.fabs == 4e-5
+    nl0 = NAL._set_sub_tol(NonconvexNLopt.NLoptAlg(:LD_LBFGS, nothing), nothing, 2e-3)
+    @test nl0.nt.ftol_abs == 2e-3
+    @test nl0.nt.ftol_rel == 0.0
 end
 
 @testitem "first_sub_tol validation and acceptance" begin
@@ -95,4 +108,16 @@ end
     @test AugLagOptions().first_sub_tol == 1e-6
     @test_throws ArgumentError AugLagOptions(first_sub_tol=0.0)
     @test_throws ArgumentError AugLagOptions(first_sub_tol=-1.0)
+end
+
+@testitem "MMA tolerance extension handles a different Tolerance type" begin
+    using NonconvexAugLagLab, NonconvexMMA, Test
+    const NAL = NonconvexAugLagLab
+    # A user-provided Tolerance with a different concrete parameterization
+    # takes the rebuild fallback instead of throwing from setfield!.
+    o = NonconvexMMA.MMAOptions(; maxiter=9, tol=NAL.Tolerance(; x=1))
+    a = NAL._set_sub_tol(nothing, o, 2e-4)
+    @test a.tol.kkt == 2e-4
+    @test a.maxiter == 9
+    @test o.tol.kkt == 1e-5  # original is not mutated
 end

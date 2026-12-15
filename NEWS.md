@@ -1,5 +1,259 @@
 # NEWS
 
+## Unreleased
+
+- **Consistent PHR inequality kernel (correctness)**: the classical
+  `λᵀg⁺ + ρ/2‖g⁺‖²` inequality term is replaced everywhere (objective,
+  gradient, analytical-gradient, Gauss-Newton/exact-Hessian, elastic,
+  split-secant and objective-recovery paths) by the shifted
+  Powell–Hestenes–Rockafellar kernel `(‖max(0, λ+ρg)‖² − ‖λ‖²)/(2ρ)`,
+  whose derivative *is* the projected multiplier update
+  `max(0, λ+ρg)`. The previous objective had zero derivative on the
+  strictly feasible side (kinking at `g = 0` when `λ > 0`), so the smooth
+  inner solve did not match the stated multiplier update; activity is now
+  `λ+ρg > 0`, not merely `g > 0`. The PBM modes use the PHR kernel on the
+  infeasible side, joining the barrier C¹ at `g = 0`.
+
+- **Complete KKT termination (new default)**: `stop_kkt = true` is now the
+  default success criterion. Once the violation passes `ctol`, a shared
+  residual evaluator checks the full primal-dual residuals of the
+  *original* model — box-projected stationarity with the effective
+  multiplier estimates, scalar and cone complementarity, the PSD
+  projection residual and kept-hard feasibility — against `kkt_tol`.
+  `:kkt_converged` is claimed for the classical quadratic and PBM/mixed
+  kernels with every constraint relaxed; the logdet modes, kept-hard
+  constraints and the elastic mode stop at feasibility and report
+  `:feasibility_completed` with the residual snapshot instead. The
+  residuals (scaled and original units) are stored on the workspace state.
+
+- **Explicit termination statuses (breaking)**: `AugLagResult.status` now
+  reports the termination reason: `:kkt_converged`,
+  `:feasibility_completed`, `:iteration_limit`, `:max_time`,
+  `:infeasible_stationary`, `:inner_failure`, `:user_stopped`,
+  `:numerical_error`. The old `:infeasible` verdict is renamed
+  `:infeasible_stationary`: the penalty-gradient test is only first-order
+  stationarity of the violation measure (it can hold at local maxima or
+  saddles, e.g. `x²−1` at `x = 0`) and is not a feasibility certificate
+  for nonconvex constraints.
+
+- **Transactional objective/violation filter (correctness)**: the outer
+  filter now stores state-independent `(f/fscale, ‖violation‖∞)` pairs
+  with additive objective margins (negative objectives and large offsets
+  can no longer reverse the acceptance logic) and multiplicative violation
+  margins. Acceptance is transactional — a rejected or blown-up trial is
+  discarded outright, the current point is blocked in the filter and the
+  penalty escalates from there; a step whose objective does not decrease
+  enough blocks its departure point (Ipopt-style filter augmentation). The
+  watchdog reference is now the scaled objective with an additive,
+  scale-aware slack.
+
+- **Anderson residual on the projected map**: the inequality Anderson
+  history records the projected-map residual `max(0, λ+θρw·g) − λ` instead
+  of the unprojected increment, so the old multiplier is reconstructed
+  exactly when the projection is active.
+
+- **Restoration-point consistency**: when a restoration point is reported,
+  the equality multipliers are re-estimated there and the final residual
+  snapshot is recomputed at the reported point, so results never combine
+  incompatible primal-dual states. The PSD multipliers `Y` are saved in the
+  workspace state and warm-continued when the block structure matches.
+
+- **PSD cone residuals**: the projected-ALM extension now reports cone
+  primal infeasibility, the relative multiplier projection residual
+  `‖Y − Π(Y−ρP)‖/max(‖Y‖,1)`, the complementarity `|⟨Z, P(x)⟩|` and the
+  stationarity contribution `−DP(x)·Z` with the effective dual
+  `Z = Π(Y−ρP)`. For the logdet penalty modes the kernel is now a smooth
+  spectral C² extension (`ψ(λ) = −log λ` for `λ ≥ δ` with matched
+  quadratic extension below), defined and continuous on all of `Sym(n)`;
+  its implied dual `(1/ρ)V diag(g(λ))Vᵀ` feeds both the multiplier update
+  and the residual hook.
+
+- **Review fixes**: KKT residuals are evaluated against the pre-update
+  multiplier/penalty state (no double-counted `ρ·c̃` at high penalty);
+  `weights` are copied, independent per kind and one entry per relaxed
+  group ordered equalities-then-inequalities; the default
+  `sub_options = nothing` no longer injects `tol = 1e-8`, so
+  `sub_tol_schedule` and `first_sub_tol` are active by default (external
+  sub-solvers get default options with the scheduled tolerance too); the
+  KKT gate checks cone complementarity and box violation; kept-hard
+  stationarity is lifted by `fscale`; warm continuation rescales carried
+  multipliers by the objective scale and validates group dimensions,
+  penalty mode, curvature and `h0`; the PBM barrier coefficient follows
+  the current penalty unless `pbm_adaptive`; `_raw_violation` and the
+  restoration phase cover semidefinite and kept-hard constraints; the
+  scaling and restoration finite-difference probes stay inside the box and
+  skip non-finite (out-of-domain) evaluations; restored points are
+  re-gated before `:kkt_converged` is claimed; the
+  split-secant penalty model follows the current `ρ`; hybrid/exact JuMP
+  Hessians use evaluator row offsets covering kept/interleaved blocks;
+  the `w_max` weight cap follows the current `ρ`; `auto_rho_init`
+  balances the scaled gradient; the `:default` schedule uses the
+  documented `ρ^-0.9` for `η`; `h0 = :penalty` implements the documented
+  `(1+ρ)⁻¹` inverse base; the two-way update evaluates the pre-tightening
+  `η`; watchdog/filter bookkeeping is fully transactional; infeasibility
+  detection is restricted to the constraint sets it can see; the box
+  barrier bound-push stays inside narrow boxes; the PBM multiplier update
+  guards its barrier denominator; `ρ_history` records every outer
+  iteration; option/input validation was extended (including
+  `rho_max ≥ rho_init`, `DiagonalPreconditioner` positivity, relaxed
+  index validation, `_cg_solve!` curvature guards, normalization timer
+  `_init_multipliers` at the start point).
+
+- **Sub-solver (`QuasiNewtonAlg`) fixes**: preconditioned Steihaug CG uses
+  the correct `α = z·r / p'Bp` (with indefinite-preconditioner fallback)
+  and a scale-relative residual floor instead of the absolute `‖r‖² <
+  1e-14` cutoff that returned zero steps for small-gradient scaled
+  objectives; exact-Hessian models refresh on the `:tron` path; the TRON projected
+  line search uses the model gradient at the Cauchy point; the predicted
+  reduction includes the Levenberg `τI` term; `soc` is formulated
+  consistently around the rejected trial; `:wolfe` implements a real
+  strong Wolfe line search; L-SR1 rejects zero update vectors (no NaN);
+  dense BFGS falls back on a failed Cholesky and validates `form`;
+  structured BFGS applies the full dense update to dense containers and
+  validates `form` at construction; the compact L-BFGS/dense/structured
+  factorizations are cached between updates; `_tron_pcg` runs exactly
+  `cg_maxiter` face iterations; `_tron_cauchy` returns early at a
+  stationary point; the driver projects the start, exits immediately when
+  stationary, sets `maxiter_reached`/`fcalls` truthfully, and validates
+  `delta0`/`tol`/`max_iter` plus curvature/globalization combinations
+  (Newton/FD-gradient/composite/split-secant models require a trust
+  region).
+
+- **SQSDP rebuild**: the subproblem is the quadratic model of the
+  augmented Lagrangian merit with multiplier-aware merit; linearized
+  scalar constraints use frozen Jacobians; semidefinite blocks are
+  linearized by exactly linear directional-derivative maps (precomputed
+  per outer iteration); block/chordal constraints are supported; original
+  box bounds are intersected with the trust region and included in the
+  merit and violation; trial steps leaving the PSD cone are backtracked;
+  sub-solver capabilities are checked; options are validated; results
+  carry a `status` (`:kkt_converged` is the default success criterion,
+  `:feasibility_completed` with `stop_kkt = false`). Multipliers are
+  recovered from the stationarity least-squares at the accepted iterate
+  (μ free, λ ≥ 0 on active rows, Z ⪰ 0, box-projected residual), because
+  the hard linearized constraints pin active iterates to the boundary
+  where the projected-AL dual map is the identity.
+
+- **Sub-solver extensions**: NLopt `_set_sub_tol` zeroes the relative
+  stopping criteria so the scheduled absolute tolerance actually governs
+  the subproblem; MMA options are reconstructed by copying every field
+  (no hard-coded 1.x field list).
+
+- **Docs**: option keywords in `docs/src/options.md` use the actual ASCII
+  names and document all five penalty modes and the kept-hard fallback;
+  the semidefinite example runs (single-vector variables); `subsolvers.md`
+  uses `globalization`/`delta0` and `NonconvexAugLagLab.reset!`; the
+  theory page's base-operator, TRON keyword and PBM statements are
+  corrected.
+
+- **Third-pass correctness/robustness fixes**:
+  - PBM barrier `-b log(1 - λg/b)` on the feasible side now matches its
+    multiplier update `λ/(1 - λg/b)` on the barrier branch (no clamping),
+    with strictly feasible rows pruned to zero by the active-set
+    projection (so inactive multipliers vanish as in the PHR map and the
+    effective dual is consistent across the objective, update and KKT
+    residual); PBM/mixed now pass the complete KKT gate. Elastic slack
+    bounds are configurable (`elastic_bound`, default `1e3`).
+  - The logdet semidefinite option is a documented smooth log-det interior
+    barrier with its derivative-implied dual; the linear `⟨Y,P⟩` term that
+    cancelled the barrier gradient is removed.
+  - The two-level inner loop stages its PSD multiplier updates on a copy
+    (committed only for an accepted outer trial) and the KKT snapshot uses
+    the committed subproblem multipliers.
+  - Warm continuation no longer overwrites user-supplied weights and
+    refreshes the L-BFGS/SR1 memory and penalty-scaled base diagonal;
+    `qn_outer_reset` (`:never`/`:penalty`/`:always`) can drop the stale
+    secant history across outer AL objectives and refresh the penalty-scaled
+    base when a reset occurs (keeping the carried base matched to the
+    retained history by default preserves the AC-OPF trajectory).
+  - Restoration column scaling uses one AD Jacobian per differentiable
+    block with a box-clipped finite-difference fallback only for
+    non-differentiable/out-of-domain blocks, instead of probing every
+    block at every coordinate.
+  - `QuasiNewtonAlg`: results now carry a populated `ConvergenceState` and
+    a real `Tolerance`; dense/structured BFGS factorizations validate their
+    cached matrix copy against direct user mutations; reference TRON uses
+    the projected-gradient initial radius, reports small-step/negative-
+    prediction statuses, and constrains the reduced-CG step by the total
+    displacement `‖s + w‖ ≤ Δ`; TRON Hessian products, reduced CG, and the
+    composite/split-secant `update!`/`apply!` reuse scratch buffers.
+  - `SQSDP`: dual recovery uses a Barzilai–Borwein step with backtracking,
+    computes the block directional derivatives once per iteration inside a
+    domain guard, and builds the QP objective matrix-free through
+    `CustomGradFunction` (no dense `n×n` Hessian materialization); scalar
+    JuMP-converted constraint blocks are covered by tests.
+  - MMA option updates copy the mutable options object with a type-stable
+    `tol` replacement instead of dynamic field reconstruction.
+
+- **Follow-up robustness/performance fixes**:
+  - PBM KKT residuals use the current `ρ·w` barrier coefficient in
+    non-adaptive mode (the stale initial `b_ineq` was previously passed);
+    regression test added.
+  - Two-level PSD multiplier staging is cleared when an accepted trial is
+    discarded/replaced by restoration, so `Y`/`Y_snap` cannot commit
+    discarded inner-loop multipliers.
+  - TRON rejects non-finite trial objectives/predictions and non-finite
+    radius ratios by shrinking the trust region instead of poisoning `Δ`
+    with NaN.
+  - Scratch buffers for composite/split-secant curvature are now pooled,
+    so nested/reentrant `apply!`/`update!` calls cannot corrupt active
+    buffers; L-BFGS `solve!`/`apply!`, Steihaug CG, and TRON projected CG
+    reuse workspaces; restoration uses sparse Jacobians where available;
+    SQSDP avoids trajectory storage when `keep_all=false`, caches the
+    matrix-free curvature action between value/gradient calls, and hoists
+    the block domain guard out of the dual-recovery loop.
+  - QuasiNewton results count gradient/Hessian objective evaluations in
+    `fcalls`, track `f_increased`, and report TRON small-step convergence
+    consistently; `delta0` semantics for `:tron` documented.
+  - Removed dead SDP `_sd_logdet`/rrule code and the unused `Y` argument of
+    the logdet term; MMA option updates fall back cleanly when a custom
+    `Tolerance` has a different concrete parameterization.
+
+- **Remaining review fixes**:
+  - Two-level staged PSD multipliers are committed only when the full
+    trial (alpha = 1) is accepted; backtracked trials no longer commit
+    multipliers computed at the full trial.
+  - `CompositeHessianApprox.update!` passes a fresh corrected secant pair
+    to arbitrary extension `update!` implementations (pooled buffers are
+    used only as internal outputs), and L-BFGS `solve!`/`apply!` workspaces
+    are pooled for reentrant/allocation-free use.
+  - TRON additionally guards non-finite trial directions and non-finite
+    predicted reductions, rejecting/shrinking those steps separately from
+    valid nonpositive-prediction exits.
+  - SQSDP dual recovery guards per-block gradients with an AD + finite-
+    difference fallback, caches small-block symmetric basis gradients so
+    line-search trials do not rerun reverse AD, and uses a merit
+    backtracking line search along the trial direction (with PSD
+    interiority).
+  - The accepted point's scaled constraint values are reused across the
+    multiplier update, Anderson residual, spectral penalty update and KKT
+    residual evaluation.
+  - PBM uses the C² Ben-Tal–Zibulevsky quadratic-log kernel with
+    `b = u²/r`: value and first/second derivatives match the PHR branch at
+    `g = 0` for active rows, the effective multiplier decays quadratically
+    on inactive rows without the `-ctol` pruning heuristic, and adaptive
+    PBM targets `min(1e-2, kkt_tol)`.
+  - `AugLagResult` and `SQSDPResult` now carry a `convstate`
+    (`ConvergenceState`) snapshot alongside `status` (backwards-compatible
+    constructors retained); restoration fallback reuses perturbation
+    buffers.
+
+- **Final robustness cleanup**:
+  - PBM barrier/multiplier evaluation guards overflow for tiny multipliers
+    (`log1p`/`0*Inf`), and adaptive PBM clamps with valid
+    `min(1e-2, ρw) ≤ ρw` bounds.
+  - SQSDP basis gradients use `M[i,j] + M[j,i]` (symmetric/exact for
+    non-symmetric block evaluations), are built lazily only for blocks that
+    become nonzero, and defer `_merit(x)` until an interior trial exists.
+  - `convstate.kkt_residual` reports the worst active KKT component
+    (stationarity, complementarity, cone residuals), and workspace states
+    expose the same `convstate` object as the result.
+  - TRON counts repeated non-finite trial rejections and exits instead of
+    consuming the full iteration budget.
+  - Removed the now-unused `feas_tol` KKT-evaluator argument; relaxed raw
+    feasibility uses the cached scaled values; SQSDP result docs updated.
+
+
 ## 0.5.2
 
 - **Sets support** (function-in-set constraints and set variables in the
@@ -18,6 +272,7 @@
   penalty gradient was sign-flipped for these components.
 - A NonconvexUno extension forwards the ALM's adaptive subproblem
   tolerances to the Uno sub-solver.
+
 ## 0.5.1
 
 - Docs: the logo now appears only in the sidebar, not in the page body.

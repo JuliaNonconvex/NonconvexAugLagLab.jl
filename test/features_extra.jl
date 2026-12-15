@@ -48,8 +48,9 @@ end
 
 @testitem "AugLagOptions: weights, lsq_multipliers and custom penalty schedule" begin
     using NonconvexAugLagLab, Test, LinearAlgebra
-    # weights needs one entry per relaxed constraint *group*: one equality
-    # and one inequality are relaxed here. Compatible pair: optimum (0.75, 0.25).
+    # weights needs one entry per relaxed constraint *group*, ordered
+    # equality groups first then inequality groups: one equality and one
+    # inequality are relaxed here. Compatible pair: optimum (0.75, 0.25).
     m = Model(x -> sum(x .^ 2))
     addvar!(m, [-5.0, -5.0], [5.0, 5.0])
     add_eq_constraint!(m, x -> x[1] + x[2] - 1)
@@ -71,8 +72,13 @@ end
     @test norm(r.minimizer - [0.75, 0.25]) < 1e-4
     @test r.trajectory !== nothing
     @test all(t -> length(t[1]) == 2, r.trajectory)
+    # the options vector is copied, never mutated or aliased across kinds
+    @test options.weights == [2.0, 2.0]
     @test_throws ArgumentError optimize(
-        m, AugLagAlg(), [0.5, 0.5]; options=AugLagOptions(weights=[1.0])
+        m, AugLagAlg(), [0.5, 0.5]; options=AugLagOptions(weights=[2.0])
+    )
+    @test_throws ArgumentError optimize(
+        m, AugLagAlg(), [0.5, 0.5]; options=AugLagOptions(weights=[1.0, -1.0])
     )
 end
 

@@ -73,8 +73,7 @@ end
             v += dot(y[k], cv) + (ρ / 2) * sum(abs2, cv)
         end
         for (k, c) in enumerate(ineq_fs)
-            gv = max.(NAL._vecval(c(z)), 0.0)
-            v += dot(λ[k], gv) + (ρ / 2) * sum(abs2, gv)
+            v += NAL._phr_value(NAL._vecval(c(z)), λ[k], ρ * w_ineq[k])
         end
         return v
     end
@@ -96,4 +95,37 @@ end
             ) / (4h^2)
     end
     @test maximum(abs.(H - Hfd)) / maximum(abs.(Hfd)) < 1e-5
+    # feasible PHR-active point: g < 0 but λ + ρ g > 0 places the inequality
+    # row in the PHR active set (the classical quadratic form would read 0)
+    x2 = [0.2, 0.2]
+    λ2 = [[3.0]]
+    y2 = [randn(length(NAL._vecval(c(x2)))) for c in eq_fs]
+    @test λ2[1][1] + ρ * (x2[1] + x2[2] - 1.0) > 0
+    function al_obj2(z)
+        v = obj(z) / fscale
+        for (k, c) in enumerate(eq_fs)
+            cv = NAL._vecval(c(z))
+            v += dot(y2[k], cv) + (ρ / 2) * sum(abs2, cv)
+        end
+        for (k, c) in enumerate(ineq_fs)
+            v += NAL._phr_value(NAL._vecval(c(z)), λ2[k], ρ * w_ineq[k])
+        end
+        return v
+    end
+    H2 = NAL._jump_al_hessian(
+        je, x2, eq_fs, ineq_fs, scales, y2, λ2, w_eq, w_ineq, Ref(ρ), fscale
+    )
+    Hfd2 = zeros(n, n)
+    for i in 1:n, j in 1:n
+        ei = zeros(n)
+        ei[i] = 1.0
+        ej = zeros(n)
+        ej[j] = 1.0
+        Hfd2[i, j] =
+            (
+                al_obj2(x2 + h * ei + h * ej) - al_obj2(x2 + h * ei - h * ej) -
+                al_obj2(x2 - h * ei + h * ej) + al_obj2(x2 - h * ei - h * ej)
+            ) / (4h^2)
+    end
+    @test maximum(abs.(H2 - Hfd2)) / maximum(abs.(Hfd2)) < 1e-5
 end

@@ -4,25 +4,30 @@
 module NonconvexAugLagLabMMAExt
 
 using NonconvexAugLagLab
-using NonconvexMMA: MMAOptions
+using NonconvexMMA: MMAOptions, MMA87, MMA02
 
+function _mma_tol(tol)
+    return NonconvexAugLagLab.Tolerance(; x=tol, fabs=tol, frel=0.0, kkt=tol, infeas=tol)
+end
+
+# Copy the mutable options and replace only `tol`: type-stable for the
+# concrete options type and robust across the 1.x option-layout changes
+# (no hard-coded field list, and the user's options object is not mutated).
 function NonconvexAugLagLab._set_sub_tol(alg, o::MMAOptions, tol)
-    return MMAOptions(;
-        maxiter=o.maxiter,
-        outer_maxiter=o.outer_maxiter,
-        maxinner=o.maxinner,
-        tol=NonconvexAugLagLab.Tolerance(; x=tol, fabs=tol, frel=0.0, kkt=tol, infeas=tol),
-        s_init=o.s_init,
-        s_incr=o.s_incr,
-        s_decr=o.s_decr,
-        store_trace=o.store_trace,
-        show_trace=o.show_trace,
-        auto_scale=o.auto_scale,
-        keep_best=o.keep_best,
-        dual_options=o.dual_options,
-        convcriteria=o.convcriteria,
-        verbose=o.verbose,
-    )
+    o2 = deepcopy(o)
+    newtol = _mma_tol(tol)
+    if newtol isa typeof(o.tol)
+        setfield!(o2, :tol, newtol)
+        return o2
+    end
+    # Fallback for a user-supplied Tolerance with a different concrete field
+    # parameterization: rebuild the options via the field list.
+    names = fieldnames(MMAOptions)
+    vals = map(n -> n === :tol ? newtol : getfield(o, n), names)
+    return MMAOptions(; NamedTuple{names}(vals)...)
+end
+function NonconvexAugLagLab._set_sub_tol(::Union{MMA87,MMA02}, ::Nothing, tol)
+    return MMAOptions(; tol=_mma_tol(tol))
 end
 
 end

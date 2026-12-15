@@ -178,12 +178,10 @@ function _set_terms(model::VecModel, i::Int, ρ, x, mults, penalty::Symbol, scal
                 feas = g .<= 0
                 s += _pbm_barrier(g[feas], λλ[feas], ρ * w)
                 if any(.!feas)
-                    gp = max.(g, 0.0)
-                    s += dot(λλ, gp) + (ρ * w / 2) * dot(gp, gp)
+                    s += _phr_value(g[.!feas], λλ[.!feas], ρ * w)
                 end
             else
-                gp = max.(g, 0.0)
-                s += dot(λλ, gp) + (ρ * w / 2) * dot(gp, gp)
+                s += _phr_value(g, λλ, ρ * w)
             end
             k_ineq += m
         end
@@ -264,17 +262,28 @@ function _set_update!(
                 g = _component_violation(vi, set) ./ sc[k2]
                 m = _component_dim(set)
                 λk = λ[k_ineq:(k_ineq + m - 1)]
-                step = θ_mult .* (ρ * w) .* g
-                if use_and_ineq && !isempty(hist_ineq)
-                    λk .= _anderson_mix(hist_ineq, λk .+ step)
-                    push!(hist_ineq, (copy(λk), step))
-                    length(hist_ineq) > anderson_depth && popfirst!(hist_ineq)
+                if penalty in (:pbm, :mixed, :mixed_logdet)
+                    r_eff = ρ * w
+                    @inbounds for j in eachindex(g)
+                        if g[j] <= 0
+                            λk[j] = _pbm_multiplier(λk[j], g[j], r_eff)
+                        else
+                            λk[j] = max(0.0, λk[j] + r_eff * g[j])
+                        end
+                    end
                 else
-                    λk .+= step
-                    push!(hist_ineq, (copy(λk), step))
-                    length(hist_ineq) > anderson_depth && popfirst!(hist_ineq)
+                    step = θ_mult .* (ρ * w) .* g
+                    if use_and_ineq && !isempty(hist_ineq)
+                        λk .= _anderson_mix(hist_ineq, λk .+ step)
+                        push!(hist_ineq, (copy(λk), step))
+                        length(hist_ineq) > anderson_depth && popfirst!(hist_ineq)
+                    else
+                        λk .+= step
+                        push!(hist_ineq, (copy(λk), step))
+                        length(hist_ineq) > anderson_depth && popfirst!(hist_ineq)
+                    end
+                    λk .= max.(λk, 0.0)
                 end
-                λk .= max.(λk, 0.0)
                 if safeguard
                     λk .= min.(λk, 1e8)
                 end
@@ -435,8 +444,7 @@ function _set_terms_ineq_term(λ, ρ, w, g, k_ineq, m, penalty)
     feas = g .<= 0
     s = _pbm_barrier(g[feas], λλ[feas], ρ * w)
     if any(.!feas)
-        gp = max.(g, 0.0)
-        s += dot(λλ, gp) + (ρ * w / 2) * dot(gp, gp)
+        s += _phr_value(g[.!feas], λλ[.!feas], ρ * w)
     end
     return s
 end
@@ -470,10 +478,9 @@ function ChainRulesCore.rrule(
             push!(eqrec, (k, vi, sc, g, k_eq, m))
             k_eq += m
         elseif penalty === :quadratic
-            gp = max.(g, 0.0)
             λλ = @view λ[k_ineq:(k_ineq + m - 1)]
-            s += dot(λλ, gp) + (ρ * w / 2) * dot(gp, gp)
-            push!(ineqrec, (k, vi, sc, g, gp, k_ineq, m, false))
+            s += _phr_value(g, λλ, ρ * w)
+            push!(ineqrec, (k, vi, sc, g, nothing, k_ineq, m, false))
             k_ineq += m
         else
             # barrier-ified branch: rare; differentiate the small term
@@ -528,10 +535,12 @@ function ChainRulesCore.rrule(
                 else
                     λλ = @view λ[k_ineq:(k_ineq + m - 1)]
                     D = _violation_jacobian(vi, comps[k])
-                    Dp = D .* (gp .> 0.0)
-                    Δvk = Δs .* (Dp .* (λλ .+ ρ * w .* gp) ./ sc)
+                    μ = max.(λλ .+ ρ * w .* g, 0.0)
+                    Δvk = Δs .* (D .* μ ./ sc)
                     Δv[k] = vi isa AbstractVector ? _collapse_cot(Δvk) : only(Δvk)
-                    Δρ_eqineq += Δs * (w / 2) * dot(gp, gp)
+                    r = ρ * w
+                    dphi_dr = dot(μ, g) / r - (dot(μ, μ) - dot(λλ, λλ)) / (2 * r^2)
+                    Δρ_eqineq += Δs * w * dphi_dr
                 end
             end
             Δρ = Δρ_psd + Δρ_eqineq

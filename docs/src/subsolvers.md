@@ -19,14 +19,15 @@ using SparseArrays
 alg = QuasiNewtonAlg(StructuredBFGSApprox(spdiagm(ones(2))))
 
 # Newton trust region: exact AD Hessian with the Steihaug–Toint method
-alg = QuasiNewtonAlg(NewtonTRApprox(); linesearch = :trustregion)
+alg = QuasiNewtonAlg(NewtonTRApprox(); globalization = :trustregion)
 ```
 
-The `linesearch` keyword is `:backtracking` (Armijo, default), `:wolfe`
+The `globalization` keyword is `:backtracking` (Armijo, default), `:wolfe`
 (strong Wolfe), `:trustregion` (Steihaug–Toint with a projected step,
-needed for `NewtonTRApprox`) or `:tron` (Lin–Moré projected CG with
-active-set identification — see [Theory](theory.md)); `max_iter`, `tol`,
-`damping` (Powell damping) and `Δ0` (initial trust-region radius) tune the
+needed for `NewtonTRApprox`, `CompositeHessianApprox` and
+`SplitSecantApprox`) or `:tron` (Lin–Moré projected CG with active-set
+identification — see [Theory](theory.md)); `max_iter`, `tol`, `damping`
+(Powell damping) and `delta0` (initial trust-region radius) tune the
 driver.
 
 ### Preconditioners
@@ -55,7 +56,7 @@ NonconvexAugLagLab.init!(H::MyApprox, n, x0)   # allocate/initialize
 NonconvexAugLagLab.apply!(Hv, H::MyApprox, v)  # matrix-vector product
 NonconvexAugLagLab.update!(H::MyApprox, s, y)  # accumulate the secant pair
 NonconvexAugLagLab.solve!(d, H::MyApprox, g)   # solve the Newton system
-Base.reset!(H::MyApprox)                       # drop accumulated curvature
+NonconvexAugLagLab.reset!(H::MyApprox)         # drop accumulated curvature
 ```
 
 Default implementations are provided for dense matrices, sparse matrices
