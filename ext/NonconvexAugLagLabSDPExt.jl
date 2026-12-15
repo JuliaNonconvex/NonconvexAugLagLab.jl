@@ -35,6 +35,11 @@ else
 end
 using LinearAlgebra
 
+# PSD-projection hook for the SQSDP dual recovery
+function NonconvexAugLagLab._sd_project_psd(M::AbstractMatrix)
+    return project_psd((Matrix(M) .+ Matrix(M)') ./ 2)
+end
+
 # Zygote cannot trace through LAPACK (`logdet` -> foreigncall); the analytic
 # rrule d/dP logdet(Symmetric(P)) = inv(P)' feeds the quasi-Newton gradient.
 _sd_logdet(P::AbstractMatrix) = logdet(Symmetric(P))

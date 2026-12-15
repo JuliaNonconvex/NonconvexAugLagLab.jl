@@ -20,18 +20,13 @@
 # step that leaves the cone is backtracked; the LMI at d = 0 is
 # P(x) ≻ 0). Semidefinite support needs NonconvexSemidefinite loaded.
 #
-# Known limitation (dual updates): the projected-AL multiplier map
-# y ← y + ρc, λ ← max(0, λ + ρg), Y ← Π(Y − ρP) gains dual information
-# from constraint violation at the subproblem solution. Because the
-# subproblem here enforces the linearized constraints as hard constraints,
-# iterates at an active constraint sit exactly on the boundary (c = 0,
-# P = 0) where the map is the identity and the multipliers cannot move away
-# from their initial value. The primal iterate still solves the merit
-# problem, but KKT certification of such degenerate active-constraint cases
-# needs subproblem multipliers (standard SQP dual recovery), which is
-# deferred to the SQSDP rebuild. Accordingly `stop_kkt` is opt-in and the
-# default termination is feasibility completion (`:feasibility_completed`),
-# with the full KKT residual snapshot always stored in `workspace.state`.
+# Dual updates: the hard linearized constraints pin an active-constraint
+# iterate exactly to the boundary, where the projected-AL multiplier map
+# is the identity (y ← y + ρc with c = 0). The multipliers are therefore
+# recovered from the stationarity least-squares at the accepted iterate
+# (`_sqsdp_dual_recovery!`: μ free, λ ≥ 0 on active rows, Z ⪰ 0, projected
+# gradient with backtracking), and the complete KKT residuals are checked
+# with the shared evaluator (`stop_kkt = true` by default).
 
 # --- options and result ------------------------------------------------------
 
@@ -60,7 +55,7 @@ function SQSDPOptions(;
     sub_solver=nothing,
     sub_options=nothing,
     keep_all::Bool=false,
-    stop_kkt::Bool=false,
+    stop_kkt::Bool=true,
     kkt_tol::Real=1e-6,
 )
     max_iter >= 0 || throw(ArgumentError("max_iter must be >= 0"))
@@ -93,8 +88,9 @@ end
 
 The result of an [`SQSDPAlg`](@ref) optimization: `minimizer`, `minimum`, the
 (`nothing`) sub-solver `results`, `trajectory` (when `keep_all = true`) and
-`status` — the termination reason (`:kkt_converged`,
-`:feasibility_completed`, `:iteration_limit`, `:numerical_error`).
+`status` — the termination reason (`:kkt_converged` by default,
+`:feasibility_completed` with `stop_kkt = false`, `:iteration_limit`,
+`:numerical_error`).
 """
 struct SQSDPResult{TM1,TM2,R,TR} <: AbstractResult
     minimizer::TM1
@@ -185,6 +181,172 @@ function _sqsdp_violation(model, x)
     return v
 end
 
+# ------------------------------------------------------------------
+# Dual recovery for the SQP multipliers
+# ------------------------------------------------------------------
+# The hard linearized constraints of the subproblem pin an active-constraint
+# iterate exactly to the boundary, where the projected-AL multiplier map
+# (y ← y + ρc, λ ← max(0, λ + ρg), Y ← Π(Y − ρP)) is the identity and the
+# duals cannot move away from their initial value. The SQP multiplier
+# estimate instead comes from stationarity: minimize the
+# Lagrangian-gradient residual
+#   ‖∇f(x) + Σ J_eqᵀ μ + Σ J_ineq,activeᵀ λ − Σ_b ∇⟨Z_b, B_b(x)⟩‖²
+# over μ free, λ ≥ 0 (active rows only), Z_b ⪰ 0 by projected gradient with
+# backtracking, and replace the stored multipliers in place (the AL merit
+# and the KKT residual hook then use them consistently).
+function _sqsdp_dual_recovery!(
+    model, eq_fs, ineq_fs, sd_fs, sd_rel, x, y, λ, Y; iters::Int=80, act_tol::Float64=1e-5
+)
+    n = length(x)
+    _, gf = NonconvexCore.value_gradient(model.objective, x)
+    gf === nothing && return false
+    gf = copy(gf)
+    # equality rows (always active)
+    J_e = zeros(0, n)
+    μ = Float64[]
+    for (k, c) in enumerate(eq_fs)
+        _, J = NonconvexCore.value_jacobian(c, x)
+        J_e = vcat(J_e, Matrix(J))
+        append!(μ, y[k])
+    end
+    # active inequality rows (at the boundary within act_tol)
+    J_i = zeros(0, n)
+    λact = Float64[]
+    act_map = Tuple{Int,Int}[]
+    for (k, c) in enumerate(ineq_fs)
+        gv = _vecval(c(x))
+        _, J = NonconvexCore.value_jacobian(c, x)
+        Jm = Matrix(J)
+        for r in eachindex(gv)
+            if gv[r] >= -act_tol
+                J_i = vcat(J_i, Jm[r:r, :])
+                push!(λact, max(λ[k][r], 0.0))
+                push!(act_map, (k, r))
+            end
+        end
+    end
+    # semidefinite blocks and their owners (constraint index, block index)
+    owners = Tuple{Int,Int}[]
+    Z = Matrix{Float64}[]
+    kb = 1
+    for i in sd_rel
+        bs = _sd_blocks_hook(sd_fs[i], x)
+        for (bi, B) in enumerate(bs)
+            push!(owners, (i, bi))
+            push!(Z, Y === nothing ? zeros(size(B)...) : Matrix(Y[kb]))
+            kb += 1
+        end
+    end
+    nb = length(Z)
+    (size(J_e, 1) == 0 && size(J_i, 1) == 0 && nb == 0) && return false
+    function _sd_grad(Zlist)
+        g = zeros(n)
+        for b in 1:nb
+            Zb = Zlist[b]
+            any(!iszero, Zb) || continue
+            i, bi = owners[b]
+            gj = NonconvexCore.value_gradient(
+                z -> begin
+                    bs = _sd_blocks_hook(sd_fs[i], z)
+                    dot(Zb, bs[bi])
+                end, x
+            )[2]
+            gj === nothing || (g .+= gj)
+        end
+        return g
+    end
+    function _residual(μv, λv, Zlist)
+        r = copy(gf)
+        size(J_e, 1) > 0 && (r .+= transpose(J_e) * μv)
+        size(J_i, 1) > 0 && (r .+= transpose(J_i) * λv)
+        nb > 0 && (r .-= _sd_grad(Zlist))
+        return r
+    end
+    # box-projected residual: gradient components pointing out of an active
+    # box bound are in the box multiplier's normal cone (not a dual error)
+    function _box_proj(r)
+        rp = copy(r)
+        for i in eachindex(rp)
+            tol_i = 1e-10 * max(1.0, abs(x[i]))
+            if x[i] <= model.box_min[i] + tol_i && rp[i] > 0
+                rp[i] = 0.0
+            elseif x[i] >= model.box_max[i] - tol_i && rp[i] < 0
+                rp[i] = 0.0
+            end
+        end
+        return rp
+    end
+    function _dp_along(r)
+        h = 1e-6 * (1 + norm(x, Inf)) / max(norm(r), 1e-12)
+        xp = x .+ h .* r
+        xm = x .- h .* r
+        out = Vector{Matrix{Float64}}(undef, nb)
+        for b in 1:nb
+            i, bi = owners[b]
+            bp = _sd_blocks_hook(sd_fs[i], xp)[bi]
+            bm = _sd_blocks_hook(sd_fs[i], xm)[bi]
+            S = (Matrix(bp) .- Matrix(bm)) ./ (2h)
+            out[b] = (S .+ S') ./ 2
+        end
+        return out
+    end
+    r = _residual(μ, λact, Z)
+    rp = _box_proj(r)
+    F = 0.5 * dot(rp, rp)
+    for _ in 1:iters
+        F <= 1e-26 && break
+        # gradients use the box-projected residual
+        gμ = size(J_e, 1) > 0 ? J_e * rp : Float64[]
+        gλ = size(J_i, 1) > 0 ? J_i * rp : Float64[]
+        # dF/dZ_b is the negative symmetric directional derivative of the
+        # block along the projected residual
+        gZ = [_dp_along(rp)[b] for b in 1:nb]
+        for b in 1:nb
+            gZ[b] .*= -1
+        end
+        step = 1.0 / max(1.0, norm(gμ) + norm(gλ) + sum(norm, gZ; init=0.0))
+        improved = false
+        for _ in 1:30
+            μn = μ .- step .* gμ
+            λn = max.(λact .- step .* gλ, 0.0)
+            Zn = Matrix{Float64}[]
+            for b in 1:nb
+                S = Z[b] .- step .* gZ[b]
+                push!(Zn, Matrix(_sd_project_psd((S .+ S') ./ 2)))
+            end
+            rn = _residual(μn, λn, Zn)
+            rpn = _box_proj(rn)
+            Fn = 0.5 * dot(rpn, rpn)
+            if isfinite(Fn) && Fn < F
+                μ, λact, Z, r, rp, F = μn, λn, Zn, rn, rpn, Fn
+                improved = true
+                break
+            end
+            step *= 0.5
+        end
+        improved || break
+    end
+    # write back in place (keeps the merit closure's references valid)
+    off = 0
+    for k in eachindex(y)
+        mk = length(y[k])
+        y[k] .= μ[(off + 1):(off + mk)]
+        off += mk
+    end
+    for k in eachindex(λ)
+        λ[k] .= 0.0
+    end
+    for (j, (k, rr)) in enumerate(act_map)
+        λ[k][rr] = λact[j]
+    end
+    if Y !== nothing
+        for b in 1:nb
+            Y[b] = Z[b]
+        end
+    end
+    return true
+end
+
 # --- driver ------------------------------------------------------------------
 
 function optimize!(workspace::SQSDPWorkspace)
@@ -250,19 +412,82 @@ function optimize!(workspace::SQSDPWorkspace)
         v += _sqsdp_box_penalty(z, model.box_min, model.box_max, ρ)
         return v
     end
-    y_pre = [copy(v) for v in y]
-    λ_pre = [copy(v) for v in λ]
-    Y_pre = Y === nothing ? nothing : [copy(m) for m in Y]
-    last_kkt = nothing
-    last_kkt_x = nothing
+    # KKT residuals at x with the stored (recovered) multipliers lifted to
+    # the effective-multiplier convention of the shared evaluator: the base
+    # multipliers satisfy base + ρc̃ = y, max(0, base + ρg̃) = λ and
+    # Π(base − ρP) = Y, so the effective estimates equal the recovered ones.
+    function _sqsdp_kkt_at(xp, yv, λv, Yv, ρv)
+        y_base = [yv[k] .- ρv .* _vecval(eq_fs[k](xp)) for k in eachindex(eq_fs)]
+        λ_base = Vector{Vector{Float64}}(undef, length(ineq_fs))
+        for k in eachindex(ineq_fs)
+            gv = _vecval(ineq_fs[k](xp))
+            lb = similar(λv[k])
+            for r in eachindex(gv)
+                if λv[k][r] > 0
+                    lb[r] = λv[k][r] - ρv * gv[r]
+                else
+                    lb[r] = min(0.0, -ρv * gv[r])
+                end
+            end
+            λ_base[k] = lb
+        end
+        Y_base = if Yv === nothing
+            nothing
+        else
+            kb = 1
+            out = Matrix{Float64}[]
+            for i in sd_rel
+                for B in _sd_blocks_hook(sd_fs[i], xp)
+                    push!(out, Matrix(Yv[kb]) .+ ρv .* Matrix(B))
+                    kb += 1
+                end
+            end
+            out
+        end
+        res = _kkt_residuals(
+            model,
+            eq_rel,
+            ineq_rel,
+            sd_rel,
+            no_eq,
+            no_ineq,
+            Int[],
+            eq_fs,
+            ineq_fs,
+            xp,
+            y_base,
+            λ_base,
+            Y_base,
+            scales1,
+            1.0,
+            w1_eq,
+            w1_ineq,
+            ρv,
+            1.0;
+            kept_penalty=false,
+        )
+        # the shared evaluator's projection residual compares its base
+        # multipliers with Π(base − ρP); with the lifted base that is not the
+        # recovered dual's fixed-point residual, so recompute it from the
+        # recovered multipliers
+        proj_res = if Yv === nothing
+            0.0
+        else
+            kk = 1
+            pr = 0.0
+            for i in sd_rel
+                for B in _sd_blocks_hook(sd_fs[i], xp)
+                    Yr = Matrix(Yv[kk])
+                    Zt = Matrix(_sd_project_psd(Yr .- ρv .* Matrix(B)))
+                    pr = max(pr, norm(Yr .- Zt) / max(norm(Yr), 1.0))
+                    kk += 1
+                end
+            end
+            pr
+        end
+        return merge(res, (; sd_proj_resid=proj_res))
+    end
     for iter in 1:max_iter
-        # snapshot the multiplier state that defines this iteration's merit
-        # and subproblem model (KKT residuals are evaluated against this
-        # pre-update state so the projected multiplier increment is not
-        # double counted)
-        y_pre = [copy(v) for v in y]
-        λ_pre = [copy(v) for v in λ]
-        Y_pre = Y === nothing ? nothing : [copy(m) for m in Y]
         # merit gradient at x (AD through the PHR/sd kernels)
         gL = NonconvexCore.value_gradient(_merit, x)[2]
         gL === nothing && (status=:numerical_error; break)
@@ -381,14 +606,10 @@ function optimize!(workspace::SQSDPWorkspace)
                     update!(approx, s, gg)
                 end
             end
-            # AL-style multiplier updates at the accepted point
-            for k in 1:neq
-                y[k] .= y[k] .+ ρ .* _vecval(eq_fs[k](xnew))
-            end
-            for k in 1:nineq
-                λ[k] .= max.(λ[k] .+ ρ .* _vecval(ineq_fs[k](xnew)), 0.0)
-            end
-            _sd_multiplier_update!(model, sd_rel, ρ, xnew, Y, :quadratic)
+            # SQP multiplier recovery from the stationarity least-squares at
+            # the accepted point (the projected-AL map cannot move at
+            # exactly satisfied linearized constraints)
+            _sqsdp_dual_recovery!(model, eq_fs, ineq_fs, sd_fs, sd_rel, xnew, y, λ, Y)
             x = xnew
             Δ = min(Δmax, 2Δ)
         else
@@ -397,33 +618,9 @@ function optimize!(workspace::SQSDPWorkspace)
         v = _sqsdp_violation(model, x)
         push!(trajectory, (copy(x), obj(x), v))
         if accepted
-            # complete KKT check at the accepted iterate: the effective
-            # multipliers y_pre + ρc̃(x), max(0, λ_pre + ρg̃(x)),
-            # Π(Y_pre − ρP(x)) are the freshly updated multiplier estimates
-            kkt = _kkt_residuals(
-                model,
-                eq_rel,
-                ineq_rel,
-                sd_rel,
-                no_eq,
-                no_ineq,
-                Int[],
-                eq_fs,
-                ineq_fs,
-                x,
-                y_pre,
-                λ_pre,
-                Y_pre,
-                scales1,
-                1.0,
-                w1_eq,
-                w1_ineq,
-                ρ,
-                1.0;
-                kept_penalty=false,
-            )
-            last_kkt = kkt
-            last_kkt_x = copy(x)
+            # complete KKT check at the accepted iterate with the recovered
+            # multipliers
+            kkt = _sqsdp_kkt_at(x, y, λ, Y, ρ)
             if kkt.feas_scaled <= ctol && kkt.box_viol <= ctol
                 if !stop_kkt
                     status = :feasibility_completed
@@ -439,32 +636,7 @@ function optimize!(workspace::SQSDPWorkspace)
         end
     end
     # final residual snapshot at the reported point
-    final_kkt = if last_kkt !== nothing && last_kkt_x == x
-        last_kkt
-    else
-        _kkt_residuals(
-            model,
-            eq_rel,
-            ineq_rel,
-            sd_rel,
-            no_eq,
-            no_ineq,
-            Int[],
-            eq_fs,
-            ineq_fs,
-            x,
-            y_pre,
-            λ_pre,
-            Y_pre,
-            scales1,
-            1.0,
-            w1_eq,
-            w1_ineq,
-            ρ,
-            1.0;
-            kept_penalty=false,
-        )
-    end
+    final_kkt = _sqsdp_kkt_at(x, y, λ, Y, ρ)
     fmin = obj(x)
     if !isfinite(fmin) ||
         !isfinite(final_kkt.feas_scaled) ||

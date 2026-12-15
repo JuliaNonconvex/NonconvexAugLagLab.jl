@@ -1175,17 +1175,45 @@ function _group_scales(model::VecModel, sel, x0)
     # Gradient-magnitude scale from one finite-difference probe per group:
     # ‖c(x₀ + δ) - c(x₀)‖ / ‖δ‖ estimates the group's gradient magnitude
     # without materializing any Jacobian (a full Jacobian of a large
-    # vector-valued constraint would be an N×N dense matrix).
+    # vector-valued constraint would be an N×N dense matrix). The probe is
+    # kept inside the box (clipped to the finite bounds), with a backward
+    # fallback when the forward probe fails or leaves the constraint's
+    # domain (non-finite values), and a scale-1 fallback when both fail.
     δ = 1e-6 .* (1 .+ abs.(x0))
-    δnorm = norm(δ)
+    xp = clamp.(x0 .+ δ, model.box_min, model.box_max)
+    δp = xp .- x0
+    xm = clamp.(x0 .- δ, model.box_min, model.box_max)
+    δm = x0 .- xm
+    np = norm(δp)
+    nm = norm(δm)
     for (kind, rel) in (("eq", eq_rel), ("ineq", ineq_rel))
         fs = kind == "eq" ? model.eq_constraints.fs : model.ineq_constraints.fs
         for i in rel
             c = fs[i]
             c0 = _vecval(c(x0))
-            c1 = _vecval(c(x0 .+ δ))
-            d = norm(c1 .- c0) / δnorm
-            push!(scales, max(1.0, d))
+            finite0 = all(isfinite, c0)
+            d = 0.0
+            if finite0 && np > 0
+                c1 = try
+                    _vecval(c(xp))
+                catch
+                    nothing
+                end
+                if c1 !== nothing && all(isfinite, c1)
+                    d = norm(c1 .- c0) / np
+                end
+            end
+            if d == 0.0 && finite0 && nm > 0
+                c1 = try
+                    _vecval(c(xm))
+                catch
+                    nothing
+                end
+                if c1 !== nothing && all(isfinite, c1)
+                    d = norm(c1 .- c0) / nm
+                end
+            end
+            push!(scales, max(1.0, isfinite(d) ? d : 0.0))
         end
     end
     return eq_rel, ineq_rel, scales
@@ -1839,17 +1867,39 @@ function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.
         submodel0.box_min,
         submodel0.box_max,
     )
+    # RAW residual vector of the restoration merit: relaxed equalities,
+    # inequalities (positive part), semidefinite violations, plus the
+    # kept-hard constraints (they are part of the model's feasibility).
+    # Using one raw vector keeps the merit and the diagonal column scaling
+    # consistent and makes the finite-difference probe a single guarded
+    # evaluation pair per coordinate.
+    function _resvec(z)
+        vals = Float64[]
+        for i in eq_rel
+            append!(vals, _vecval(model.eq_constraints.fs[i](z)))
+        end
+        for i in ineq_rel
+            append!(vals, max.(_vecval(model.ineq_constraints.fs[i](z)), 0.0))
+        end
+        for i in sd_rel
+            append!(vals, _sd_violation(model, i, z))
+        end
+        for c in submodel0.eq_constraints.fs
+            append!(vals, _vecval(c(z)))
+        end
+        for c in submodel0.ineq_constraints.fs
+            append!(vals, max.(_vecval(c(z)), 0.0))
+        end
+        for i in kept_sd_idx
+            append!(vals, _sd_violation(model, i, z))
+        end
+        return vals
+    end
     objr = z -> begin
+        # RAW constraint values (the physical feasibility metric, not the
+        # solver's internal scaled one): pure summation so the objective
+        # stays AD-differentiable for the inner quasi-Newton solve.
         v = 0.0
-        # RAW constraint values: the restoration merit is the physical
-        # feasibility metric, not the solver's internal scaled one (the
-        # CJR scales weight the groups by their Jacobian norms, which on
-        # problems like SAND makes a small-scale group like the volume
-        # constraint dominate the merit while the equilibrium group —
-        # the physically meaningful one — is ignored). Variable-level
-        # conditioning is handled by the formulation's diagonal scaling
-        # below instead. Kept-hard constraints are part of the model's
-        # feasibility and are included as well.
         for i in eq_rel
             v += sum(abs2, _vecval(model.eq_constraints.fs[i](z)))
         end
@@ -1891,49 +1941,35 @@ function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.
     # unit norm: the raw merit would otherwise be dominated by the most
     # sensitive blocks (e.g. the stiffness-column dominated displacement
     # block in SAND, whose J'J conditioning stalls an unscaled
-    # first-order solve).
+    # first-order solve). The probe steps stay inside the box and
+    # non-finite evaluations (a probe leaving a constraint's domain) are
+    # skipped per column.
     nz = length(x)
     hfd = sqrt(eps(Float64)) .* (1 .+ abs.(x))
     dcol = zeros(nz)
     for i in 1:nz
         zp = copy(x)
-        zp[i] += hfd[i]
         zm = copy(x)
-        zm[i] -= hfd[i]
-        for k in eq_rel
-            cp = _vecval(model.eq_constraints.fs[k](zp))
-            cm = _vecval(model.eq_constraints.fs[k](zm))
-            δ = (cp .- cm) ./ (2 * hfd[i])
-            dcol[i] += sum(abs2, δ)
+        zp[i] = min(x[i] + hfd[i], submodel0.box_max[i])
+        zm[i] = max(x[i] - hfd[i], submodel0.box_min[i])
+        den = zp[i] - zm[i]
+        den > 0 || continue
+        rp = try
+            _resvec(zp)
+        catch
+            nothing
         end
-        for k in ineq_rel
-            gp = max.(_vecval(model.ineq_constraints.fs[k](zp)), 0.0)
-            gm = max.(_vecval(model.ineq_constraints.fs[k](zm)), 0.0)
-            δ = (gp .- gm) ./ (2 * hfd[i])
-            dcol[i] += sum(abs2, δ)
+        rm = try
+            _resvec(zm)
+        catch
+            nothing
         end
-        for c in submodel0.eq_constraints.fs
-            cp = _vecval(c(zp))
-            cm = _vecval(c(zm))
-            δ = (cp .- cm) ./ (2 * hfd[i])
-            dcol[i] += sum(abs2, δ)
-        end
-        for c in submodel0.ineq_constraints.fs
-            gp = max.(_vecval(c(zp)), 0.0)
-            gm = max.(_vecval(c(zm)), 0.0)
-            δ = (gp .- gm) ./ (2 * hfd[i])
-            dcol[i] += sum(abs2, δ)
-        end
-        for k in sd_rel
-            vp = _sd_violation(model, k, zp)
-            vm = _sd_violation(model, k, zm)
-            δ = (vp .- vm) ./ (2 * hfd[i])
-            dcol[i] += sum(abs2, δ)
-        end
-        for k in kept_sd_idx
-            vp = _sd_violation(model, k, zp)
-            vm = _sd_violation(model, k, zm)
-            δ = (vp .- vm) ./ (2 * hfd[i])
+        if rp !== nothing &&
+            rm !== nothing &&
+            length(rp) == length(rm) &&
+            all(isfinite, rp) &&
+            all(isfinite, rm)
+            δ = (rp .- rm) ./ den
             dcol[i] += sum(abs2, δ)
         end
     end
@@ -3846,6 +3882,18 @@ _sd_multiplier_update!(model, sd_rel, ρ, x, Y, penalty) = nothing
 # `BlockSDConstraint` (overridden by the extension when the chordal helpers
 # of NonconvexSemidefinite are available).
 _sd_blocks_hook(c, x) = (c(x),)
+
+# PSD projection of a symmetric matrix (extension hook; throws when the
+# semidefinite extension is not loaded).
+function _sd_project_psd(M)
+    return throw(
+        ArgumentError(
+            "Semidefinite constraints are selected for relaxation but " *
+            "NonconvexSemidefinite is not loaded; load it to enable the " *
+            "projected augmented Lagrangian for semidefinite constraints.",
+        ),
+    )
+end
 
 # Cone KKT residuals of the relaxed semidefinite constraints at `x` with the
 # stored multipliers `Y`: returns (primal infeasibility, relative projection

@@ -227,16 +227,28 @@ end
     @test_throws ArgumentError SQSDPOptions(ctol=0.0)
     @test_throws ArgumentError SQSDPOptions(memory=0)
     @test_throws ArgumentError SQSDPOptions(kkt_tol=0.0)
-    # the result carries a status; default termination is feasibility
-    # completion (the hard linearized constraints pin active iterates to the
-    # boundary where the projected-AL dual map is the identity)
+    # the result carries a status; the stationarity least-squares dual
+    # recovery certifies the KKT point by default (stop_kkt = true)
     m = Model(x -> x[1]^2)
     addvar!(m, [-5.0], [5.0])
     add_sd_constraint!(m, x -> [x[1] - 2.0;;])
     opts = SQSDPOptions(; max_iter=30, sub_solver=sub, sub_options=so)
-    r = optimize(m, SQSDPAlg(), [3.0]; options=opts)
+    vm3, x03, _ = NonconvexCore.tovecmodel(m, [3.0])
+    ws3 = Workspace(vm3, SQSDPAlg(), x03; options=opts)
+    r = NonconvexCore.optimize!(ws3)
     @test abs(r.minimizer[1] - 2.0) < 1e-3
-    @test r.status == :feasibility_completed
+    @test r.status == :kkt_converged
+    # the recovered PSD multiplier matches the KKT multiplier ∇f = DP·Y = 4
+    @test ws3.state.Y[1][1] ≈ 4.0 atol = 1e-4
+    @test ws3.state.residuals.stat_scaled < 1e-5
+    # feasibility-only mode reports completion at the feasible iterate
+    r_feas = optimize(
+        m,
+        SQSDPAlg(),
+        [3.0];
+        options=SQSDPOptions(; max_iter=30, sub_solver=sub, sub_options=so, stop_kkt=false),
+    )
+    @test r_feas.status == :feasibility_completed
     @test SQSDPResult([0.0], 0.0, nothing, nothing).status == :unknown
     # original box constraints are respected and enforced in the violation
     mb = Model(x -> x[1]^2)
@@ -258,4 +270,42 @@ end
     rc = optimize(dm, SQSDPAlg(), [2.0, 2.0]; options=opts)
     @test rc.minimizer ≈ [1.0, 1.0] atol = 1e-2
     @test minimum(eigvals(Symmetric(P(rc.minimizer)))) >= -1e-5
+end
+
+@testitem "SQSDP: scalar constraints, dual recovery and feasibility-only mode" begin
+    using NonconvexAugLagLab, NonconvexCore, NonconvexIpopt, Test, LinearAlgebra
+    # min (x1-1)^2 + (x2-3)^2 s.t. x1 + x2 = 1: optimum (-0.5, 1.5),
+    # multiplier y = 3
+    m = Model(x -> (x[1] - 1)^2 + (x[2] - 3)^2)
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    add_ineq_constraint!(m, x -> [x[1] - 0.2], [0.0])
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [0.5, 0.5])
+    ws = Workspace(
+        vm,
+        SQSDPAlg(),
+        x0;
+        options=SQSDPOptions(;
+            max_iter=30, sub_solver=IpoptAlg(), sub_options=IpoptOptions(print_level=0)
+        ),
+    )
+    r = NonconvexCore.optimize!(ws)
+    @test r.status == :kkt_converged
+    @test norm(r.minimizer - [-0.5, 1.5]) < 1e-4
+    @test ws.state.y[1][1] ≈ 3.0 atol = 1e-4
+    @test ws.state.λ[1][1] ≈ 0.0 atol = 1e-4
+    # the feasibility-only mode stops at the feasible iterate with the
+    # completion status
+    r_f = optimize(
+        m,
+        SQSDPAlg(),
+        [0.5, 0.5];
+        options=SQSDPOptions(;
+            max_iter=30,
+            stop_kkt=false,
+            sub_solver=IpoptAlg(),
+            sub_options=IpoptOptions(print_level=0),
+        ),
+    )
+    @test r_f.status == :feasibility_completed
 end

@@ -80,8 +80,10 @@
   multipliers by the objective scale and validates group dimensions,
   penalty mode, curvature and `h0`; the PBM barrier coefficient follows
   the current penalty unless `pbm_adaptive`; `_raw_violation` and the
-  restoration phase cover semidefinite and kept-hard constraints;
-  restored points are re-gated before `:kkt_converged` is claimed; the
+  restoration phase cover semidefinite and kept-hard constraints; the
+  scaling and restoration finite-difference probes stay inside the box and
+  skip non-finite (out-of-domain) evaluations; restored points are
+  re-gated before `:kkt_converged` is claimed; the
   split-secant penalty model follows the current `ρ`; hybrid/exact JuMP
   Hessians use evaluator row offsets covering kept/interleaved blocks;
   the `w_max` weight cap follows the current `ρ`; `auto_rho_init`
@@ -117,18 +119,20 @@
   (Newton/FD-gradient/composite/split-secant models require a trust
   region).
 
-- **SQSDP rebuild (first cut, documented limitations)**: the subproblem
-  is the quadratic model of the augmented Lagrangian merit with
-  multiplier-aware merit and AL multiplier updates; linearized scalar
-  constraints use frozen Jacobians; semidefinite blocks are linearized by
-  exactly linear directional-derivative maps (precomputed per outer
-  iteration); block/chordal constraints are supported; original box
-  bounds are intersected with the trust region and included in the merit
-  and violation; trial steps leaving the PSD cone are backtracked;
+- **SQSDP rebuild**: the subproblem is the quadratic model of the
+  augmented Lagrangian merit with multiplier-aware merit; linearized
+  scalar constraints use frozen Jacobians; semidefinite blocks are
+  linearized by exactly linear directional-derivative maps (precomputed
+  per outer iteration); block/chordal constraints are supported; original
+  box bounds are intersected with the trust region and included in the
+  merit and violation; trial steps leaving the PSD cone are backtracked;
   sub-solver capabilities are checked; options are validated; results
-  carry a `status` (`:feasibility_completed` default, `:kkt_converged`
-  opt-in via `stop_kkt = true`), because the projected-AL dual map is
-  degenerate at exactly-satisfied linearized constraints (documented).
+  carry a `status` (`:kkt_converged` is the default success criterion,
+  `:feasibility_completed` with `stop_kkt = false`). Multipliers are
+  recovered from the stationarity least-squares at the accepted iterate
+  (μ free, λ ≥ 0 on active rows, Z ⪰ 0, box-projected residual), because
+  the hard linearized constraints pin active iterates to the boundary
+  where the projected-AL dual map is the identity.
 
 - **Sub-solver extensions**: NLopt `_set_sub_tol` zeroes the relative
   stopping criteria so the scheduled absolute tolerance actually governs

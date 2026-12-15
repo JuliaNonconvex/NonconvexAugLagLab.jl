@@ -149,7 +149,7 @@ function CompositeHessianApprox(qn::AbstractHessianApprox, build_terms)
 end
 
 init!(H::CompositeHessianApprox, n, x0) = (init!(H.qn, n, x0); H)
-reset!(H::CompositeHessianApprox) = (reset!(H.qn); H)
+reset!(H::CompositeHessianApprox) = (reset!(H.qn); H.terms[]=(); H)
 function update!(H::CompositeHessianApprox, s, y)
     # structured secant (Dennis-Gay-Welsch): subtract the exact terms'
     # curvature from the secant pair so the quasi-Newton model covers only
@@ -1108,6 +1108,9 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             # predicted reduction of the regularized model actually solved
             # (Hv includes the Levenberg τI term)
             pred = -(slope + dot(d, Hv(d)) / 2)
+            # a nonpositive model decrease means the model offers no descent
+            # (stationary or degenerate model): exit instead of spinning
+            pred <= 0 && break
             push!(merits, fx)
             length(merits) > M && popfirst!(merits)
             fref = maximum(merits)
@@ -1589,8 +1592,10 @@ function _steihaug(approx, g, Δ, τ=0.0, M=nothing, cg_tol=nothing, cg_maxiter=
     # small on scaled objectives; an absolute 1e-14 floor on ‖r‖² returned
     # a zero step whenever ‖g‖ < 1e-7 regardless of the requested tolerance)
     rtol2 = eps(Float64)^2 * rnorm2_0
+    Bp = similar(g)
     for _ in 1:maxit
-        Bp = _hessmatvec(approx, p) .+ τ .* p
+        apply!(Bp, approx, p)
+        Bp .+= τ .* p
         pBp = dot(p, Bp)
         if pBp <= 0
             # negative curvature: hit the boundary along p
