@@ -161,10 +161,11 @@
     (committed only for an accepted outer trial) and the KKT snapshot uses
     the committed subproblem multipliers.
   - Warm continuation no longer overwrites user-supplied weights and
-    refreshes the L-BFGS/SR1 memory and penalty-scaled base diagonal; the
-    outer loop refreshes the penalty-scaled base diagonal on every penalty
-    change and exposes `qn_outer_reset` (`:never`/`:penalty`/`:always`) to
-    drop the stale secant history across outer AL objectives.
+    refreshes the L-BFGS/SR1 memory and penalty-scaled base diagonal;
+    `qn_outer_reset` (`:never`/`:penalty`/`:always`) can drop the stale
+    secant history across outer AL objectives and refresh the penalty-scaled
+    base when a reset occurs (keeping the carried base matched to the
+    retained history by default preserves the AC-OPF trajectory).
   - Restoration column scaling uses one AD Jacobian per differentiable
     block with a box-clipped finite-difference fallback only for
     non-differentiable/out-of-domain blocks, instead of probing every

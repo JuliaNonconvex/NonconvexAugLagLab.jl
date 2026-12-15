@@ -19,7 +19,7 @@
 | `lsq_multipliers` | `true` | initialize equality multipliers from the least-squares stationarity residual (matrix-free CGLS on `Jv`/`Jᵀv` products only) |
 | `scaling` | `true` | normalize relaxed constraints by their gradient magnitudes and the objective by its initial magnitude |
 | `memory` | `50` | L-BFGS memory of the built-in sub-solver (one warm-started history across outer iterations) |
-| `qn_outer_reset` | `:never` | drop the carried secant history across outer iterations: `:never`, `:penalty` (when `ρ` or a group weight changes) or `:always` |
+| `qn_outer_reset` | `:never` | drop the carried secant history across outer iterations: `:never`, `:penalty` (when `ρ` or a group weight changes, refreshing the penalty-scaled base) or `:always` |
 | `elastic` | `false` | elastic ALM: relax equalities through slack variables |
 | `elastic_mu` | `1e3` | slack penalty coefficient of the elastic mode |
 | `elastic_bound` | `1e3` | box bound on the elastic slack variables |

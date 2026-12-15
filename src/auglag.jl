@@ -281,9 +281,10 @@ end
   is measured faster on the AC-OPF/TopOpt benchmarks; `:penalty` — reset
   whenever the penalty `ρ` or a selective group weight changes, since the
   secant model of the old AL objective is then stale; `:always` — reset
-  every outer iteration). The penalty-scaled base diagonal of the L-BFGS /
-  SR1 / split-secant models is always refreshed to the current penalty,
-  independently of this option.
+  every outer iteration). The split-secant penalty base always follows
+  `ρ`; the L-BFGS / SR1 penalty-scaled base diagonal is refreshed with `ρ`
+  when a reset occurs (and on warm continuation), while with `:never` the
+  carried base stays matched to the retained secant history.
 - `curvature`: the curvature approximation of the built-in subproblem
   solver, `:lbfgs` (default), `:sr1` (limited-memory symmetric rank-one —
   captures indefiniteness, intended for the trust-region subproblems),
@@ -3613,10 +3614,6 @@ function optimize!(workspace::AugLagWorkspace)
             split_ρ[] = ρ
             _refresh_penalty_h0!(qn_approx.qn_pen.H0, ρ)
         end
-        # Refresh the penalty-scaled base diagonal of the quasi-Newton
-        # models for the current outer penalty (the warm-continuation helper
-        # also refreshes the base diagonal and trims the memory).
-        _refresh_outer_base!(qn_approx, ρ)
         if qn_outer_reset !== :never &&
             qn_approx !== nothing &&
             (
@@ -3628,6 +3625,11 @@ function optimize!(workspace::AugLagWorkspace)
             # drop the stale secant history of the previous outer AL
             # objective (penalty/multiplier/weight changes alter its Hessian)
             reset!(qn_approx)
+            # with a fresh history the penalty-scaled base diagonal follows
+            # the current penalty; when history is carried (:never) the base
+            # stays matched to it (changing it mid-history was measured to
+            # degrade the default AC-OPF trajectory)
+            _refresh_outer_base!(qn_approx, ρ)
         end
         if jump_newton_active && qn_approx isa JumpNewtonTRApprox
             # Warm-start the Steihaug preconditioner with the Cholesky of
