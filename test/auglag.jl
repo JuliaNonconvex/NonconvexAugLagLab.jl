@@ -1300,8 +1300,22 @@ end
     sel = RelaxConstraintSelection(eq=false, sd=false)
     y, λ_ = NAL._init_multipliers(vm_, sel)
     λ_[1] .= 1.5
+    eq_fs_ = Function[]
+    ineq_fs_ = [z -> NAL._vecval(vm_.ineq_constraints.fs[1](z))]
     for x in ([0.8, 0.8], [-0.3, -0.3])  # violated / PHR-active feasible
-        al = NAL._auglag_objective(vm_, sel, nothing, 10.0, y, λ_, z -> 0.0, :quadratic)
+        al = NAL._auglag_objective_scaled(
+            vm_,
+            sel,
+            (Float64[], [1.0]),
+            10.0,
+            y,
+            λ_,
+            z -> 0.0,
+            :quadratic,
+            z -> sum(z .^ 2),
+            eq_fs_,
+            ineq_fs_,
+        )
         _, ga = NonconvexCore.value_gradient(al, x)
         gr = zeros(2)
         _, gJ = NonconvexCore.value_gradient(
@@ -1902,4 +1916,105 @@ end
     NonconvexCore.optimize!(wsa)
     @test wsa.state.fscale ≈ 50.0
     @test wsa.state.ρ ≈ 2.0 atol = 1e-3
+end
+
+@testitem "AugLagAlg: guarded scaling probe and warm base-scaling refresh" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # out-of-box start: the forward probe is clipped by the bound slack
+    # rather than jumping to the bound (true gradient magnitude 2·5 = 10)
+    m = Model(x -> x[1]^2)
+    addvar!(m, [0.0], [1.0])
+    add_eq_constraint!(m, x -> x[1]^2 - 1)
+    vm, _, _ = NonconvexCore.tovecmodel(m, [0.5])
+    sel = RelaxConstraintSelection(sd=false)
+    _, _, scales = NAL._group_scales(vm, sel, [5.0])
+    @test abs(scales[1] - 10.0) < 1e-2
+    # warm continuation with a new rho_init refreshes the penalty-scaled
+    # L-BFGS base diagonal (direct base 1+ρ)
+    m1 = Model(x -> x[1]^2)
+    addvar!(m1, [-5.0], [5.0])
+    add_eq_constraint!(m1, x -> x[1] - 1)
+    vm1, x1, _ = NonconvexCore.tovecmodel(m1, [0.0])
+    ws1 = Workspace(
+        vm1,
+        AugLagAlg(),
+        x1;
+        options=AugLagOptions(; max_iter=20, h0=:penalty, rho_init=10.0),
+    )
+    r1 = NonconvexCore.optimize!(ws1)
+    @test r1.status == :kkt_converged
+    @test ws1.state.approx.H0.d ≈ [1.0 + 10.0]
+    ws2 = Workspace(
+        vm1,
+        AugLagAlg(),
+        x1;
+        options=AugLagOptions(;
+            max_iter=20, h0=:penalty, rho_init=100.0, warm_continue=true
+        ),
+    )
+    ws2.state = ws1.state
+    r2 = NonconvexCore.optimize!(ws2)
+    @test r2.status == :kkt_converged
+    @test ws2.state.approx.H0.d ≈ [1.0 + 100.0]
+end
+
+@testitem "AugLagAlg: PBM kernel derivative, elastic bound and outer curvature reset" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # The feasible-side PBM kernel is derivative-consistent with the
+    # multiplier update map λ/(1 - λ g / b) everywhere on g ≤ 0 (and strictly
+    # decreases the effective multiplier for strictly feasible rows).
+    u = 1.5
+    c = 4.0
+    h = 1e-6
+    for g in (-2.0, -0.5, 0.0)
+        vp = NAL._pbm_barrier([g + h], [u], c)
+        vm = NAL._pbm_barrier([g - h], [u], c)
+        @test (vp - vm) / (2h) ≈ u / (1 - u * g / c) atol = 1e-5
+    end
+    @test (u / (1 - u * (-2.0) / c)) < u
+    # elastic_bound is validated and threaded into the elastic submodel
+    @test_throws ArgumentError AugLagOptions(; elastic_bound=0.0)
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_eq_constraint!(m, x -> x[1] - 1)
+    re = optimize(
+        m,
+        AugLagAlg(),
+        [0.0];
+        options=AugLagOptions(; max_iter=30, elastic=true, elastic_bound=50.0),
+    )
+    @test isfinite(re.minimum)
+    # qn_outer_reset is validated and actually clears the carried secant
+    # history at the end of every outer iteration when :always
+    @test_throws ArgumentError AugLagOptions(; qn_outer_reset=:bogus)
+    m2 = Model(x -> (x[1] - 1)^2 + (x[2] - 1)^2)
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m2, x -> x[1] + x[2] - 1)
+    vm, x0, _ = NonconvexCore.tovecmodel(m2, [0.0, 0.0])
+    ws = Workspace(
+        vm, AugLagAlg(), x0; options=AugLagOptions(; max_iter=5, qn_outer_reset=:always)
+    )
+    NonconvexCore.optimize!(ws)
+    @test isempty(ws.state.approx.s)
+    # warm continuation uses the new weights when the user supplies them
+    # instead of silently overwriting them with the stored selective weights
+    mw = Model(x -> x[1]^2)
+    addvar!(mw, [-5.0], [5.0])
+    add_eq_constraint!(mw, x -> x[1] - 1)
+    vmw, xw, _ = NonconvexCore.tovecmodel(mw, [0.0])
+    ws1 = Workspace(
+        vmw, AugLagAlg(), xw; options=AugLagOptions(; max_iter=5, weights=[1.0])
+    )
+    NonconvexCore.optimize!(ws1)
+    ws2 = Workspace(
+        vmw,
+        AugLagAlg(),
+        xw;
+        options=AugLagOptions(; max_iter=5, weights=[3.0], warm_continue=true),
+    )
+    ws2.state = ws1.state
+    NonconvexCore.optimize!(ws2)
+    @test ws2.state.w_eq ≈ [3.0]
 end

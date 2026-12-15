@@ -19,7 +19,7 @@ r.trajectory  # vector of (x, f(x), ‖v(x)‖∞) per outer iteration
 | Status | Meaning |
 |---|---|
 | `:kkt_converged` | The full KKT residuals of the original model (feasibility, stationarity, complementarity, cone residuals) passed the tolerance gate. |
-| `:feasibility_completed` | The violation passed `ctol` in feasibility-only mode (`stop_kkt = false`), or KKT stationarity is unverifiable (experimental PBM/logdet kernels, kept-hard constraints without multipliers, elastic mode). |
+| `:feasibility_completed` | The violation passed `ctol` in feasibility-only mode (`stop_kkt = false`), or KKT stationarity is unverifiable (logdet cone barriers, kept-hard constraints without multipliers, elastic mode). |
 | `:infeasible_stationary` | The iterate is a bound-projected stationary point of the violation measure at the capped penalty — a first-order condition, *not* a feasibility certificate for nonconvex constraints. |
 | `:iteration_limit` | `max_iter` outer iterations were exhausted. |
 | `:max_time` | The wall-clock budget `max_time` was exhausted. |

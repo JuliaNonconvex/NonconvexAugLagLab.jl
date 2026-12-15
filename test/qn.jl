@@ -327,8 +327,12 @@ end
             [0.5, 0.5],
         )
         @test r.minimizer ≈ [1.0, 1.0] atol = 1e-6
-        # the reported KKT residual is the projected-gradient norm
-        @test r.tol.kkt < 1e-6
+        # the reported KKT residual is the projected-gradient norm and the
+        # result carries a populated convergence snapshot
+        @test r.tol.kkt == 1e-8
+        @test r.convstate !== nothing
+        @test r.convstate.kkt_residual < 1e-6
+        @test r.convstate.kkt_converged
         # iterations left on the table: the solver stopped before the budget
         @test r.iter < 50
     end
@@ -753,7 +757,10 @@ end
     addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
     r0 = optimize(m2, QuasiNewtonAlg(; max_iter=10), [0.0, 0.0])
     @test r0.iter == 0
-    @test r0.tol.kkt < 1e-8
+    @test r0.tol.kkt == 1e-6
+    @test r0.convstate !== nothing
+    @test r0.convstate.kkt_residual < 1e-8
+    @test r0.convstate.kkt_converged
     # an out-of-box start is projected into the box
     m3 = Model(x -> (x[1] - 1.0)^2)
     addvar!(m3, [0.0], [0.5])
@@ -772,7 +779,8 @@ end
         m, QuasiNewtonAlg(; tol=1e-12, max_iter=100, globalization=:trustregion), [1.0, 1.0]
     )
     @test norm(r.minimizer) < 1e-3
-    @test r.tol.kkt < 1e-11
+    @test r.tol.kkt == 1e-12
+    @test r.convstate.kkt_residual < 1e-11
     # large objective offsets are handled by the trust-region subproblem too
     m2 = Model(x -> -1e6 + (x[1] - 1.0)^2 + (x[2] - 2.0)^2)
     addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
@@ -780,4 +788,51 @@ end
     r2 = optimize(m2, AugLagAlg(), [0.0, 0.0]; options=AugLagOptions(; max_iter=200))
     @test r2.status == :kkt_converged
     @test norm(r2.minimizer - [0.0, 1.0]) < 1e-3
+end
+
+@testitem "QuasiNewtonAlg: cache validation, TRON radius/status and convstate" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra, SparseArrays
+    const NAL = NonconvexAugLagLab
+    # Direct user mutation of the dense BFGS matrix invalidates the cached
+    # factorization (no stale solves).
+    Hinv = DenseBFGSApprox(form=:inverse)
+    NAL.init!(Hinv, 2, zeros(2))
+    bv = zeros(2)
+    NAL.apply!(bv, Hinv, [1.0, 1.0])
+    @test bv ≈ [1.0, 1.0]
+    Hinv.H .= 2.0 .* Matrix(I, 2, 2)
+    NAL.apply!(bv, Hinv, [1.0, 1.0])
+    @test bv ≈ [0.5, 0.5]
+    Hh = DenseBFGSApprox(form=:hessian)
+    NAL.init!(Hh, 2, zeros(2))
+    dh = zeros(2)
+    NAL.solve!(dh, Hh, [1.0, 2.0])
+    Hh.H .= 2.0 .* Matrix(I, 2, 2)
+    NAL.solve!(dh, Hh, [1.0, 2.0])
+    @test dh ≈ [0.5, 1.0]
+    # Structured BFGS cache validation too
+    B = spdiagm(ones(2))
+    Hs = StructuredBFGSApprox(B)
+    NAL.init!(Hs, 2, zeros(2))
+    NAL.solve!(dh, Hs, [1.0, 2.0])
+    Hs.B .= 2.0 .* spdiagm(ones(2))
+    NAL.solve!(dh, Hs, [1.0, 2.0])
+    @test dh ≈ [0.5, 1.0]
+    # Reduced CG accounts for the existing Cauchy step: with s0 = 0.8 and
+    # Δ = 1 the boundary step is w = 0.2 (‖s0 + w‖ = 1), not w = 1.
+    w, st = NAL._reduced_cg([true], v -> v, [-1.0], 1.0, 0.1; s0=[0.8])
+    @test st == :boundary
+    @test w ≈ [0.2] atol = 1e-12
+    # Cauchy small-step status is reported through the status keyword
+    cstat = Ref(:success)
+    NAL._tron_cauchy([0.0], [1.0], v -> v, 0.0, 1.0, [-10.0], [10.0]; status=cstat)
+    @test cstat[] == :small_step
+    # GenericResult carries the convergence state and tol is a Tolerance
+    m = Model(x -> (x[1] - 1.0)^2)
+    addvar!(m, [-5.0], [5.0])
+    r = optimize(m, QuasiNewtonAlg(; tol=1e-7), [0.0])
+    @test r.convstate !== nothing
+    @test r.convstate.kkt_converged
+    @test r.convstate.kkt_residual < 1e-7
+    @test r.tol.kkt == 1e-7
 end

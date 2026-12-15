@@ -139,13 +139,16 @@ subproblem iterate via `build_terms(x)` (the Gauss-Newton penalty terms
 of the AL objective, or the label-selected exact terms). `solve!` is the
 quasi-Newton inverse (the CG preconditioner role).
 """
-struct CompositeHessianApprox{Q<:AbstractHessianApprox,B} <: AbstractHessianApprox
+mutable struct CompositeHessianApprox{Q<:AbstractHessianApprox,B} <: AbstractHessianApprox
     qn::Q
     build_terms::B
     terms::Base.RefValue{Any}
+    # reusable buffer for the exact-term curvature in update! (avoids one
+    # length-n allocation per accepted subproblem step)
+    scratch::Vector{Float64}
 end
 function CompositeHessianApprox(qn::AbstractHessianApprox, build_terms)
-    return CompositeHessianApprox(qn, build_terms, Ref{Any}(()))
+    return CompositeHessianApprox(qn, build_terms, Ref{Any}(()), Float64[])
 end
 
 init!(H::CompositeHessianApprox, n, x0) = (init!(H.qn, n, x0); H)
@@ -155,7 +158,8 @@ function update!(H::CompositeHessianApprox, s, y)
     # curvature from the secant pair so the quasi-Newton model covers only
     # the remainder (the terms are those of the iterate the step started
     # from, which is the right linearization point)
-    ty = similar(y)
+    ty = H.scratch
+    resize!(ty, length(y))
     fill!(ty, 0.0)
     for t in H.terms[]
         apply_term!(ty, t, s)
@@ -191,11 +195,19 @@ preconditioner (the secant inverse of the dominant term — the correct
 scaling, as opposed to the remainder inverse measured harmful on
 case5).
 """
-struct SplitSecantApprox{Q1<:AbstractHessianApprox,Q2<:AbstractHessianApprox,F} <:
-       AbstractHessianApprox
+mutable struct SplitSecantApprox{Q1<:AbstractHessianApprox,Q2<:AbstractHessianApprox,F} <:
+               AbstractHessianApprox
     qn_rem::Q1
     qn_pen::Q2
     grad_penalty::F
+    # reusable buffer for the penalty-model matvec in apply! (avoids one
+    # length-n allocation per CG iteration)
+    scratch::Vector{Float64}
+end
+function SplitSecantApprox(
+    qn_rem::AbstractHessianApprox, qn_pen::AbstractHessianApprox, grad_penalty
+)
+    return SplitSecantApprox(qn_rem, qn_pen, grad_penalty, Float64[])
 end
 
 function init!(H::SplitSecantApprox, n, x0)
@@ -211,7 +223,8 @@ end
 solve!(d, H::SplitSecantApprox, g) = solve!(d, H.qn_pen, g)
 function apply!(Bv, H::SplitSecantApprox, v)
     apply!(Bv, H.qn_rem, v)
-    Bv2 = similar(v)
+    Bv2 = H.scratch
+    resize!(Bv2, length(v))
     apply!(Bv2, H.qn_pen, v)
     Bv .+= Bv2
     return Bv
@@ -569,15 +582,28 @@ function update!(H::DenseBFGSApprox, s, y)
     return H
 end
 
+# Return a cached factorization of `H.H` that is guaranteed to match the
+# current matrix contents. The cache stores `(factorization, copy(matrix))`
+# so a user mutating `H.H` directly (bypassing update!/reset!) invalidates
+# the stale factorization instead of returning results for the old matrix.
+function _dense_factorization!(H::DenseBFGSApprox; kind::Symbol=:lu)
+    snap = H.cache
+    if snap === nothing || !(snap[2] == H.H)
+        F = kind === :lu ? lu(H.H) : cholesky(Symmetric(H.H); check=false)
+        H.cache = (F, copy(H.H))
+        return F
+    end
+    return snap[1]
+end
+
 function apply!(Bv, H::DenseBFGSApprox, v)
     if H.form === :inverse
         # the stored matrix is B⁻¹, so the direct matvec must solve with it
-        # (the LU factorization is cached between updates)
-        if H.cache === nothing
-            H.cache = lu(H.H)
-        end
+        # (the LU factorization is cached between updates, validated against
+        # the current matrix contents)
+        F = _dense_factorization!(H; kind=:lu)
         copyto!(Bv, v)
-        return ldiv!(H.cache, Bv)
+        return ldiv!(F, Bv)
     else
         return mul!(Bv, H.H, v)
     end
@@ -591,11 +617,9 @@ function solve!(d, H::DenseBFGSApprox, g)
         # nonpositive curvature, so H stays positive definite). A failed
         # factorization (e.g. a user-mutated indefinite H) falls back to the
         # steepest-descent direction instead of returning garbage.
-        if H.cache === nothing
-            H.cache = cholesky(Symmetric(H.H); check=false)
-        end
-        if issuccess(H.cache)
-            return copyto!(d, H.cache \ g)
+        F = _dense_factorization!(H; kind=:cholesky)
+        if issuccess(F)
+            return copyto!(d, F \ g)
         else
             return copyto!(d, g)
         end
@@ -684,11 +708,15 @@ end
 
 apply!(Bv, H::StructuredBFGSApprox, v) = mul!(Bv, H.B, v)
 function solve!(d, H::StructuredBFGSApprox, g)
-    # the dense Cholesky factorization is cached between updates
-    if H.cache === nothing
-        H.cache = cholesky(Symmetric(Matrix(H.B)); check=false)
+    # the dense Cholesky factorization is cached between updates, validated
+    # against the current B contents so direct user mutations are noticed
+    snap = H.cache
+    if snap === nothing || !(snap[2] == H.B)
+        F = cholesky(Symmetric(Matrix(H.B)); check=false)
+        H.cache = (F, copy(H.B))
+    else
+        F = snap[1]
     end
-    F = H.cache
     if issuccess(F)
         return copyto!(d, F \ g)
     else
@@ -992,6 +1020,27 @@ function _projected_gnorm(g, x, lb, ub; tol=1e-10)
     return s
 end
 
+# Build the GenericResult convergence snapshot from the final KKT
+# stationarity and the last accepted step's displacement/objective change.
+function _qn_convstate(stationarity, Δx, Δf, fx, tol)
+    cs = ConvergenceState{Float64}()
+    cs.Δx = Δx
+    cs.Δf = Δf
+    cs.relΔf = Δf / (abs(fx) + max(tol, eps(Float64)))
+    cs.kkt_residual = stationarity
+    cs.ipopt_residual = stationarity
+    cs.infeas = 0.0
+    cs.x_converged = Δx < max(tol, eps(Float64))
+    cs.fabs_converged = Δf < tol
+    cs.frel_converged = cs.relΔf < tol
+    cs.kkt_converged = stationarity < tol
+    cs.ipopt_converged = cs.kkt_converged
+    cs.infeas_converged = true
+    cs.f_increased = false
+    cs.converged = cs.kkt_converged
+    return cs
+end
+
 function optimize!(workspace::QuasiNewtonWorkspace)
     model = workspace.model
     approx = workspace.approx
@@ -1050,20 +1099,36 @@ function optimize!(workspace::QuasiNewtonWorkspace)
     else
         norm(g, Inf)
     end
+    tol_obj = Tolerance(;
+        x=optimizer.tol,
+        fabs=optimizer.tol,
+        frel=optimizer.tol,
+        kkt=optimizer.tol,
+        infeas=0.0,
+    )
     if stationarity0 < optimizer.tol || optimizer.max_iter == 0
+        cs0 = _qn_convstate(stationarity0, Inf, Inf, fx, optimizer.tol)
         return GenericResult(
             optimizer,
             copy(workspace.x0),
             x,
             fx,
             counter[],
-            false,
-            Tolerance(; kkt=stationarity0),
-            nothing,
+            optimizer.max_iter == 0 && stationarity0 >= optimizer.tol,
+            tol_obj,
+            cs0,
             nfev,
         )
     end
-    Δ = optimizer.delta0
+    # reference TRON starts its trust region from the projected gradient
+    # (min(max(1, ‖g‖∞/10), max_radius)); the other globalizations use the
+    # configured initial radius delta0.
+    max_radius = min(1 / sqrt(2 * eps(Float64)), 100.0)
+    Δ = if optimizer.globalization === :tron
+        min(max(1.0, stationarity0 / 10), max_radius)
+    else
+        optimizer.delta0
+    end
     τ = optimizer.levenberg ? 1e-8 : 0.0
     merits = Float64[]
     M = 5
@@ -1073,6 +1138,10 @@ function optimize!(workspace::QuasiNewtonWorkspace)
     αC = 1.0
     num_success = 0
     cgtol = optimizer.cg_tol === nothing ? 0.1 : optimizer.cg_tol
+    # last accepted step's displacement/objective change (for convstate)
+    last_dx = Inf
+    last_df = Inf
+    tron_status = :unknown
     for iter in 1:optimizer.max_iter
         counter[] += 1
         d = similar(x)
@@ -1091,16 +1160,28 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             if approx isa NewtonTRApprox || approx isa JumpNewtonTRApprox
                 approx.H .= approx.hessfun(x)
             end
+            # single reusable Hessian-vector buffer for every TRON model
+            # product (no length-n allocation per CG/Cauchy/line-search call)
+            Hvbuf = zeros(n)
             Hv = v -> begin
-                Hv0 = _hessmatvec(approx, v)
-                Hv0 .+ τ .* v
+                _hessmatvec!(Hvbuf, approx, v)
+                Hvbuf .+= τ .* v
+                return Hvbuf
             end
-            αC, sC = _tron_cauchy(x, g, Hv, Δ, αC, lb, ub)
+            cstatus = Ref(:success)
+            αC, sC = _tron_cauchy(x, g, Hv, Δ, αC, lb, ub; status=cstatus)
+            if cstatus[] !== :success
+                tron_status = cstatus[]
+                break
+            end
             d, _ = _tron_pcg(
                 x, g, Hv, Δ, cgtol, sC, lb, ub; max_cgiter=optimizer.cg_maxiter
             )
             d = _project(x, d, lb, ub)
-            norm(d) < 1e-12 && break
+            if norm(d) < 1e-12
+                tron_status = :small_step
+                break
+            end
             xnew = x .+ d
             fnew = fobj(xnew)
             ared = fx - fnew
@@ -1110,7 +1191,10 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             pred = -(slope + dot(d, Hv(d)) / 2)
             # a nonpositive model decrease means the model offers no descent
             # (stationary or degenerate model): exit instead of spinning
-            pred <= 0 && break
+            if pred <= 0
+                tron_status = :neg_pred
+                break
+            end
             push!(merits, fx)
             length(merits) > M && popfirst!(merits)
             fref = maximum(merits)
@@ -1128,6 +1212,8 @@ function optimize!(workspace::QuasiNewtonWorkspace)
                 s = d
                 y = copy(gradfun(xnew)) .- g
                 update!(approx, s, y, x, xnew)
+                last_dx = maximum(abs.(xnew .- x))
+                last_df = abs(fnew - fx)
                 x .= xnew
                 fx = fnew
                 g .= gradfun(x)
@@ -1180,6 +1266,8 @@ function optimize!(workspace::QuasiNewtonWorkspace)
                 s = d
                 y = copy(gradfun(xnew)) .- g
                 update!(approx, s, y, x, xnew)
+                last_dx = maximum(abs.(xnew .- x))
+                last_df = abs(fnew - fx)
                 x .= xnew
                 fx = fnew
                 g .= gradfun(x)
@@ -1221,6 +1309,8 @@ function optimize!(workspace::QuasiNewtonWorkspace)
                     s = s_tot
                     y = copy(gradfun(xnsoc)) .- g
                     update!(approx, s, y, x, xnsoc)
+                    last_dx = maximum(abs.(xnsoc .- x))
+                    last_df = abs(fnsoc - fx)
                     x .= xnsoc
                     fx = fnsoc
                     g .= gradfun(x)
@@ -1269,6 +1359,8 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             y = _damped_secant(y, s, Bs)
         end
         update!(approx, s, y, x, xnew)
+        last_dx = maximum(abs.(xnew .- x))
+        last_df = abs(fxnew - fx)
         x .= xnew
         fx = fxnew
         g .= gxnew
@@ -1284,17 +1376,16 @@ function optimize!(workspace::QuasiNewtonWorkspace)
     else
         norm(g, Inf)
     end
+    if optimizer.globalization === :tron && tron_status === :small_step
+        last_dx = 0.0
+    end
     maxiter_reached = counter[] >= optimizer.max_iter && stationarity >= optimizer.tol
+    cs = _qn_convstate(stationarity, last_dx, last_df, fx, optimizer.tol)
+    if optimizer.globalization === :tron && tron_status === :small_step
+        cs.x_converged = true
+    end
     return GenericResult(
-        optimizer,
-        copy(workspace.x0),
-        x,
-        fx,
-        counter[],
-        maxiter_reached,
-        Tolerance(; kkt=stationarity),
-        nothing,
-        nfev,
+        optimizer, copy(workspace.x0), x, fx, counter[], maxiter_reached, tol_obj, cs, nfev
     )
 end
 
@@ -1344,7 +1435,7 @@ end
 # s = P(x - αg) - x with the sufficient-decrease test q(s) ≤ μ₀ s'g and
 # ‖s‖ ≤ μ₁Δ, via interpolation/extrapolation of α (carried across
 # iterations as a warm start).
-function _tron_cauchy(x, g, Hv, Δ, α, lb, ub; μ0=1e-2, μ1=1.0, σ=10.0)
+function _tron_cauchy(x, g, Hv, Δ, α, lb, ub; μ0=1e-2, μ1=1.0, σ=10.0, status=nothing)
     s = zeros(length(x))
     Hs = similar(s)
     _, brkmax = _breakpoints(x, .-g, lb, ub)
@@ -1368,7 +1459,10 @@ function _tron_cauchy(x, g, Hv, Δ, α, lb, ub; μ0=1e-2, μ1=1.0, σ=10.0)
                 slope == 0.0 && break
                 qs < μ0 * slope && break
             end
-            α < sqrt(nextfloat(0.0)) && break
+            if α < sqrt(nextfloat(0.0))
+                status === nothing || (status[] = :small_step)
+                break
+            end
         end
     else
         αs = α
@@ -1392,7 +1486,7 @@ end
 # Reduced conjugate gradients on the free set:
 #   min ½w'(Z'HZ)w + g_free'w  s.t. ‖w‖ ≤ Δ,
 # with the boundary / negative-curvature / rtol exits; returns (w, status).
-function _reduced_cg(free, Hv, gfree, Δ, cgtol)
+function _reduced_cg(free, Hv, gfree, Δ, cgtol; s0=nothing)
     m = length(gfree)
     w = zeros(m)
     r = .-gfree
@@ -1400,35 +1494,79 @@ function _reduced_cg(free, Hv, gfree, Δ, cgtol)
     rr = dot(r, r)
     gf0 = sqrt(rr)
     gf0 < 1e-14 && return w, :optimal
-    z = zeros(length(free))
+    n = length(free)
+    # The reduced-CG step w adds to the current total step s0 (the Cauchy
+    # point), so the trust-region constraint is ‖s0 + Z w‖ ≤ Δ, not ‖w‖ ≤ Δ.
+    # Split s0 into the free and fixed (active) parts so the quadratic
+    # boundary step checks the norm of the full displacement without
+    # allocating full-length vectors per CG iteration.
+    s0free = zeros(m)
+    fixed_norm2 = 0.0
+    if s0 !== nothing
+        k = 1
+        @inbounds for i in 1:n
+            if free[i]
+                s0free[k] = s0[i]
+                k += 1
+            else
+                fixed_norm2 += s0[i]^2
+            end
+        end
+    end
+    z = zeros(n)
+    function _norm2_total(wv)
+        acc = fixed_norm2
+        @inbounds for i in eachindex(wv)
+            t = s0free[i] + wv[i]
+            acc += t * t
+        end
+        return acc
+    end
     for _ in 1:m
-        fill!(z, 0.0)
-        z[free] .= p
-        Hp = (Hv(z))[free]
-        pHp = dot(p, Hp)
+        k = 1
+        @inbounds for i in 1:n
+            if free[i]
+                z[i] = p[k]
+                k += 1
+            else
+                z[i] = 0.0
+            end
+        end
+        Hfull = Hv(z)
+        pHp = 0.0
+        k = 1
+        @inbounds for i in 1:n
+            if free[i]
+                pHp += p[k] * Hfull[i]
+                k += 1
+            end
+        end
+        a = dot(p, p)
+        wp = dot(s0free, p) + dot(w, p)
+        b = 2 * wp
+        c = _norm2_total(w) - Δ^2
         if pHp <= 0
             # negative curvature: ride to the trust-region boundary
-            a = dot(p, p)
-            b = 2 * dot(w, p)
-            c = dot(w, w) - Δ^2
             disc = max(b^2 - 4a * c, 0.0)
             τ = (-b + sqrt(disc)) / (2a)
             w .+= τ .* p
             return w, :boundary
         end
         α = rr / pHp
-        wnew = w .+ α .* p
-        if dot(wnew, wnew) >= Δ^2
-            a = dot(p, p)
-            b = 2 * dot(w, p)
-            c = dot(w, w) - Δ^2
+        if _norm2_total(w) + 2 * α * wp + α^2 * a >= Δ^2
             disc = max(b^2 - 4a * c, 0.0)
             τ = (-b + sqrt(disc)) / (2a)
             w .+= τ .* p
             return w, :boundary
         end
-        w .= wnew
-        r .-= α .* Hp
+        w .+= α .* p
+        k = 1
+        @inbounds for i in 1:n
+            if free[i]
+                r[k] -= α * Hfull[i]
+                k += 1
+            end
+        end
         rrnew = dot(r, r)
         sqrt(rrnew) <= cgtol * gf0 && return w, :optimal
         p .= .-r .+ (rrnew / rr) .* p
@@ -1499,7 +1637,7 @@ function _tron_pcg(x, g, Hv, Δ, cgtol, s, lb, ub; max_cgiter=nothing)
         gxw = Hs .+ g
         gfree = gxw[free]
         gfnorm = norm(gfree)
-        w, cgstatus = _reduced_cg(free, Hv, gfree, Δ, cgtol)
+        w, cgstatus = _reduced_cg(free, Hv, gfree, Δ, cgtol; s0=s)
         w = _tron_linesearch(xw, Hv, gxw, w, free, lb, ub)
         s[free] .+= w
         Hs .= Hv(s)
@@ -1531,7 +1669,14 @@ end
 # formula with the model-quadratic-based factor αq and the reference
 # thresholds/factors).
 function _tron_radius(
-    Δ, ratio, s_norm, αq, σ1=0.25, σ2=0.5, σ3=4.0, max_radius=1 / sqrt(eps(Float64))
+    Δ,
+    ratio,
+    s_norm,
+    αq,
+    σ1=0.25,
+    σ2=0.5,
+    σ3=4.0,
+    max_radius=min(1 / sqrt(2 * eps(Float64)), 100.0),
 )
     return if ratio < 1e-4
         min(max(αq, σ1) * s_norm, σ2 * Δ)
@@ -1555,9 +1700,13 @@ function _initialized(H::StructuredBFGSApprox, n::Int)
     return size(H.B, 1) == n && size(H.B, 2) == n && n > 0
 end
 
-function _hessmatvec(approx::AbstractHessianApprox, v)
-    Hv = similar(v)
+function _hessmatvec!(Hv, approx::AbstractHessianApprox, v)
     apply!(Hv, approx, v)
+    return Hv
+end
+function _hessmatvec(approx::AbstractHessianApprox, v)
+    Hv = similar(v, Float64)
+    _hessmatvec!(Hv, approx, v)
     return Hv
 end
 

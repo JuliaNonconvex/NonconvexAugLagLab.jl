@@ -309,3 +309,20 @@ end
     )
     @test r_f.status == :feasibility_completed
 end
+
+@testitem "SQSDP: JuMP-converted scalar constraint blocks" begin
+    using NonconvexAugLagLab, NonconvexCore, NonconvexIpopt, Test, LinearAlgebra, JuMP
+    jm = JuMP.Model()
+    JuMP.@variable(jm, -5 <= x[1:2] <= 5, start=0.0)
+    JuMP.@objective(jm, Min, (x[1] - 1)^2 + (x[2] - 3)^2)
+    JuMP.@constraint(jm, x[1] + x[2] == 1)
+    JuMP.@constraint(jm, x[1] >= -0.2)
+    dm = DictModel(jm)
+    x0 = NonconvexCore.getinit(dm)
+    opts = SQSDPOptions(;
+        max_iter=40, sub_solver=IpoptAlg(), sub_options=IpoptOptions(print_level=0)
+    )
+    r = optimize(dm, SQSDPAlg(), x0; options=opts)
+    @test r.status == :kkt_converged
+    @test norm(r.minimizer[:x] - [-0.2, 1.2]) < 1e-3
+end

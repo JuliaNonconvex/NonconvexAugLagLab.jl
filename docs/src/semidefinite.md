@@ -27,7 +27,8 @@ when relaxing) folds them into the augmented Lagrangian. In the classical
 quadratic mode the projection residual, cone complementarity and
 stationarity enter the KKT residual snapshot (and the `:kkt_converged`
 gate); the experimental `:logdet` / `:mixed_logdet` penalty modes use the
-logdet kernel on the semidefinite blocks instead. See
+smooth log-det interior barrier (with its derivative-implied dual) on the
+semidefinite blocks instead. See
 [Theory](theory.md) for the derivation.
 
 [`AugLagAlg`](@ref)`()` uses the built-in `QuasiNewtonAlg`, which relaxes

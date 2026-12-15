@@ -6,13 +6,20 @@
 # with multiplier update Y ← Π_{S₊ⁿ}(Y - ρ P(x)). Gradients flow through the
 # analytic rrule of `project_psd`.
 #
-# Logdet nonlinear rescaling (`penalty = :logdet` / `:mixed_logdet`,
-# Polyak-Teboulle / Kočvara-Stingl modified barrier for the PSD cone,
-# clean-room): the penalty term is
-#     φ(x) = -(1/ρ) logdet P(x) + ⟨Y, P(x)⟩     (defined for P ≻ 0)
-# with multiplier update Y ← Π_{S₊ⁿ}(P(x)⁻¹/ρ) (the barrier-stationarity
-# dual estimate, safeguarded). Outside the cone the projected quadratic
-# term takes over, so the subproblems stay defined everywhere.
+# Logdet interior barrier (`penalty = :logdet` / `:mixed_logdet`, clean-room
+# Kočvara-Stingl-style log-det barrier with the outer penalty as the barrier
+# parameter): the subproblem term is
+#     φ(x) = (1/ρ) ψ(P(x)),   ψ(P) = -log det P  (P ≻ 0)
+# with a spectral C² quadratic extension below δ for PSD-boundary/non-PD
+# probes, so subproblems stay defined everywhere. The effective dual is the
+# barrier derivative
+#     Y = (1/ρ) V diag(g(λ)) Vᵀ,   g(λ) = -ψ'(λ) > 0
+# and the multiplier update records that value; the linear term ⟨Y, P⟩ is
+# deliberately NOT added to the subproblem objective (adding the updated
+# dual there cancels the barrier gradient exactly and makes the kernel
+# degenerate). This is an interior barrier method with domain-preserving
+# globalization, not a nonlinear-rescaling AL multiplier method; the KKT
+# diagnostic uses the same implied dual.
 module NonconvexAugLagLabSDPExt
 
 using NonconvexAugLagLab
@@ -126,7 +133,7 @@ _projected_term(Y, ρ, B) = begin
     (sum(abs2, Z) - sum(abs2, Y)) / (2ρ)
 end
 
-_logdet_term(Y, ρ, B) = (1 / ρ) * _logdet_barrier_value(B) + dot(Y, B)
+_logdet_term(Y, ρ, B) = (1 / ρ) * _logdet_barrier_value(B)
 
 function NonconvexAugLagLab._sd_terms(model::VecModel, sd_rel, ρ, x, Y, penalty)
     fns = model.sd_constraints.fs
@@ -152,12 +159,11 @@ function NonconvexAugLagLab._sd_multiplier_update!(
     for i in sd_rel
         for B in _sd_blocks(model.sd_constraints.fs[i], x)
             Y[k] = if use_logdet
-                # Barrier-AL step: the effective dual of the smooth logdet
-                # kernel, U = (1/ρ) V diag(g(λ)) Vᵀ, matching the kernel
-                # derivative (note: at the fixed point the linear term ⟨U,P⟩
-                # cancels the barrier gradient exactly, which is why the
-                # kernel lands short of the projected quadratic on the
-                # covariance MLE — kept experimental).
+                # Effective dual implied by the smooth logdet barrier's
+                # derivative, U = (1/ρ) V diag(g(λ)) Vᵀ (matching the
+                # kernel derivative and the KKT diagnostic; it is recorded
+                # as the multiplier estimate, not added linearly to the
+                # subproblem objective).
                 _logdet_dual(B, ρ)
             else
                 project_psd(Y[k] - ρ * B)

@@ -19,8 +19,10 @@
 | `lsq_multipliers` | `true` | initialize equality multipliers from the least-squares stationarity residual (matrix-free CGLS on `Jv`/`Jᵀv` products only) |
 | `scaling` | `true` | normalize relaxed constraints by their gradient magnitudes and the objective by its initial magnitude |
 | `memory` | `50` | L-BFGS memory of the built-in sub-solver (one warm-started history across outer iterations) |
+| `qn_outer_reset` | `:never` | drop the carried secant history across outer iterations: `:never`, `:penalty` (when `ρ` or a group weight changes) or `:always` |
 | `elastic` | `false` | elastic ALM: relax equalities through slack variables |
 | `elastic_mu` | `1e3` | slack penalty coefficient of the elastic mode |
+| `elastic_bound` | `1e3` | box bound on the elastic slack variables |
 | `warm_continue` | `false` | reuse the previous run's iterate, rescaled multipliers, weights and curvature when `optimize!` is called again on the same workspace |
 | `stop_kkt` | `true` | complete KKT termination (see the status table in [Result](result.md)) |
 | `kkt_tol` | `1e-6` | tolerance of the KKT residuals (scaled units) |
@@ -37,15 +39,16 @@ quadratic term.
 # whose gradient IS the projected multiplier estimate max(0, λ+ρg)
 options = AugLagOptions(penalty = :quadratic)
 
-# PBM (Ben-Tal & Zibulevsky): shifted logarithmic barrier on the feasible
-# side, PHR fallback on the infeasible side (C¹ at g = 0)
+# PBM (Ben-Tal & Zibulevsky): logarithmic barrier on the feasible side
+# (-b log(1 - λg/b), derivative-matched to the multiplier update), PHR
+# on the infeasible side (C¹ at g = 0)
 options = AugLagOptions(penalty = :pbm)
 
 # Mixed: PBM for inequalities, quadratic for equalities
 options = AugLagOptions(penalty = :mixed)
 
-# Experimental cone kernels on the semidefinite blocks:
-# :logdet (logdet nonlinear rescaling) / :mixed_logdet (PBM + logdet)
+# Experimental cone kernel on the semidefinite blocks:
+# :logdet (smooth log-det interior barrier) / :mixed_logdet (PBM + logdet)
 options = AugLagOptions(penalty = :logdet)
 ```
 

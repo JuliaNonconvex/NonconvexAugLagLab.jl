@@ -20,9 +20,9 @@
   *original* model — box-projected stationarity with the effective
   multiplier estimates, scalar and cone complementarity, the PSD
   projection residual and kept-hard feasibility — against `kkt_tol`.
-  `:kkt_converged` is only claimed for the classical quadratic kernel with
-  every constraint relaxed; the PBM/logdet kernels, kept-hard constraints
-  and the elastic mode stop at feasibility and report
+  `:kkt_converged` is claimed for the classical quadratic and PBM/mixed
+  kernels with every constraint relaxed; the logdet modes, kept-hard
+  constraints and the elastic mode stop at feasibility and report
   `:feasibility_completed` with the residual snapshot instead. The
   residuals (scaled and original units) are stored on the workspace state.
 
@@ -145,6 +145,44 @@
   uses `globalization`/`delta0` and `NonconvexAugLagLab.reset!`; the
   theory page's base-operator, TRON keyword and PBM statements are
   corrected.
+
+- **Third-pass correctness/robustness fixes**:
+  - PBM barrier `-b log(1 - λg/b)` on the feasible side now matches its
+    multiplier update `λ/(1 - λg/b)` on the barrier branch (no clamping),
+    with strictly feasible rows pruned to zero by the active-set
+    projection (so inactive multipliers vanish as in the PHR map and the
+    effective dual is consistent across the objective, update and KKT
+    residual); PBM/mixed now pass the complete KKT gate. Elastic slack
+    bounds are configurable (`elastic_bound`, default `1e3`).
+  - The logdet semidefinite option is a documented smooth log-det interior
+    barrier with its derivative-implied dual; the linear `⟨Y,P⟩` term that
+    cancelled the barrier gradient is removed.
+  - The two-level inner loop stages its PSD multiplier updates on a copy
+    (committed only for an accepted outer trial) and the KKT snapshot uses
+    the committed subproblem multipliers.
+  - Warm continuation no longer overwrites user-supplied weights and
+    refreshes the L-BFGS/SR1 memory and penalty-scaled base diagonal; the
+    outer loop refreshes the penalty-scaled base diagonal on every penalty
+    change and exposes `qn_outer_reset` (`:never`/`:penalty`/`:always`) to
+    drop the stale secant history across outer AL objectives.
+  - Restoration column scaling uses one AD Jacobian per differentiable
+    block with a box-clipped finite-difference fallback only for
+    non-differentiable/out-of-domain blocks, instead of probing every
+    block at every coordinate.
+  - `QuasiNewtonAlg`: results now carry a populated `ConvergenceState` and
+    a real `Tolerance`; dense/structured BFGS factorizations validate their
+    cached matrix copy against direct user mutations; reference TRON uses
+    the projected-gradient initial radius, reports small-step/negative-
+    prediction statuses, and constrains the reduced-CG step by the total
+    displacement `‖s + w‖ ≤ Δ`; TRON Hessian products, reduced CG, and the
+    composite/split-secant `update!`/`apply!` reuse scratch buffers.
+  - `SQSDP`: dual recovery uses a Barzilai–Borwein step with backtracking,
+    computes the block directional derivatives once per iteration inside a
+    domain guard, and builds the QP objective matrix-free through
+    `CustomGradFunction` (no dense `n×n` Hessian materialization); scalar
+    JuMP-converted constraint blocks are covered by tests.
+  - MMA option updates copy the mutable options object with a type-stable
+    `tol` replacement instead of dynamic field reconstruction.
 
 ## 0.5.1
 

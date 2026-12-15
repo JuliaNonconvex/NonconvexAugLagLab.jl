@@ -22,6 +22,7 @@ using NonconvexCore:
     VectorOfFunctions,
     AbstractResult,
     GenericResult,
+    ConvergenceState,
     Tolerance
 import NonconvexCore: Workspace, optimize!, _optimize_precheck
 

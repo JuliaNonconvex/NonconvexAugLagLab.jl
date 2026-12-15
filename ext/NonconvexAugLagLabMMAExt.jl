@@ -10,13 +10,13 @@ function _mma_tol(tol)
     return NonconvexAugLagLab.Tolerance(; x=tol, fabs=tol, frel=0.0, kkt=tol, infeas=tol)
 end
 
-# Reconstruct the options by copying every field of the installed version
-# with `tol` replaced: robust across the 1.x option-layout changes (no
-# hard-coded field list).
+# Copy the mutable options and replace only `tol`: type-stable for the
+# concrete options type and robust across the 1.x option-layout changes
+# (no hard-coded field list, and the user's options object is not mutated).
 function NonconvexAugLagLab._set_sub_tol(alg, o::MMAOptions, tol)
-    names = fieldnames(MMAOptions)
-    vals = map(n -> n === :tol ? _mma_tol(tol) : getfield(o, n), names)
-    return MMAOptions(; NamedTuple{names}(vals)...)
+    o2 = deepcopy(o)
+    setfield!(o2, :tol, _mma_tol(tol))
+    return o2
 end
 function NonconvexAugLagLab._set_sub_tol(::Union{MMA87,MMA02}, ::Nothing, tol)
     return MMAOptions(; tol=_mma_tol(tol))

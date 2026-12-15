@@ -283,30 +283,108 @@ function _sqsdp_dual_recovery!(
         out = Vector{Matrix{Float64}}(undef, nb)
         for b in 1:nb
             i, bi = owners[b]
-            bp = _sd_blocks_hook(sd_fs[i], xp)[bi]
-            bm = _sd_blocks_hook(sd_fs[i], xm)[bi]
-            S = (Matrix(bp) .- Matrix(bm)) ./ (2h)
+            # Evaluate the block at the perturbed points inside a domain
+            # guard: a trial direction can leave a block's domain (e.g. a
+            # sqrt or inverse inside a nonlinear LMI). If either side fails
+            # or is non-finite, try a smaller step one-sided; failing that,
+            # use a zero derivative for this block (never poison the dual
+            # recovery with NaNs).
+            function _block_at(z)
+                v = try
+                    _sd_blocks_hook(sd_fs[i], z)[bi]
+                catch
+                    return nothing
+                end
+                v === nothing && return nothing
+                M = try
+                    Matrix(v)
+                catch
+                    return nothing
+                end
+                all(isfinite, M) || return nothing
+                return M
+            end
+            bp = _block_at(xp)
+            bm = _block_at(xm)
+            S = if bp !== nothing && bm !== nothing
+                (bp .- bm) ./ (2h)
+            else
+                # one-sided fallback with a reduced step, then zero
+                M0 = _block_at(x)
+                h1 = h / 10
+                M1 = _block_at(x .+ h1 .* r)
+                S1 = if M0 !== nothing && M1 !== nothing
+                    (M1 .- M0) ./ h1
+                else
+                    M2 = _block_at(x .- h1 .* r)
+                    if M0 !== nothing && M2 !== nothing
+                        (M0 .- M2) ./ h1
+                    else
+                        zeros(size(Z[b]))
+                    end
+                end
+                S1
+            end
             out[b] = (S .+ S') ./ 2
         end
         return out
     end
+    # dot products over the full parameter state (μ, λ, Z) without
+    # concatenating the state vectors
+    function _state_dot(aμ, aλ, aZ, bμ, bλ, bZ)
+        acc = 0.0
+        acc += dot(aμ, bμ)
+        acc += dot(aλ, bλ)
+        for b in eachindex(aZ)
+            acc += dot(aZ[b], bZ[b])
+        end
+        return acc
+    end
     r = _residual(μ, λact, Z)
     rp = _box_proj(r)
     F = 0.5 * dot(rp, rp)
+    prev_μ = Float64[]
+    prev_λ = Float64[]
+    prev_Z = Matrix{Float64}[]
+    prev_gμ = Float64[]
+    prev_gλ = Float64[]
+    prev_gZ = Matrix{Float64}[]
+    have_prev = false
+    # Barzilai-Borwein step from the previous projected-gradient iterate
+    # (with a safeguarded initial scale); the backtracking line search below
+    # guarantees descent regardless of the BB estimate.
+    step_bb = 1.0 / max(1.0, sqrt(dot(rp, rp)))
     for _ in 1:iters
         F <= 1e-26 && break
         # gradients use the box-projected residual
         gμ = size(J_e, 1) > 0 ? J_e * rp : Float64[]
         gλ = size(J_i, 1) > 0 ? J_i * rp : Float64[]
         # dF/dZ_b is the negative symmetric directional derivative of the
-        # block along the projected residual
-        gZ = [_dp_along(rp)[b] for b in 1:nb]
+        # block along the projected residual (computed once per iteration)
+        dpr = nb > 0 ? _dp_along(rp) : Matrix{Float64}[]
+        gZ = Matrix{Float64}[]
         for b in 1:nb
-            gZ[b] .*= -1
+            push!(gZ, -dpr[b])
         end
-        step = 1.0 / max(1.0, norm(gμ) + norm(gλ) + sum(norm, gZ; init=0.0))
+        step = step_bb
+        if have_prev
+            sμ = μ .- prev_μ
+            sλ = λact .- prev_λ
+            sZ = [Z[b] .- prev_Z[b] for b in 1:nb]
+            yμ = gμ .- prev_gμ
+            yλ = gλ .- prev_gλ
+            yZ = [gZ[b] .- prev_gZ[b] for b in 1:nb]
+            ss = _state_dot(sμ, sλ, sZ, sμ, sλ, sZ)
+            sy = _state_dot(sμ, sλ, sZ, yμ, yλ, yZ)
+            yy = _state_dot(yμ, yλ, yZ, yμ, yλ, yZ)
+            if isfinite(sy) && sy > 1e-30 * max(ss, yy, 1e-30)
+                step = clamp(ss / sy, 1e-12, 1e12)
+            elseif isfinite(yy) && yy > 0
+                step = clamp(sy / max(yy, 1e-30), 1e-12, 1e12)
+            end
+        end
         improved = false
-        for _ in 1:30
+        for _ in 1:50
             μn = μ .- step .* gμ
             λn = max.(λact .- step .* gλ, 0.0)
             Zn = Matrix{Float64}[]
@@ -318,6 +396,11 @@ function _sqsdp_dual_recovery!(
             rpn = _box_proj(rn)
             Fn = 0.5 * dot(rpn, rpn)
             if isfinite(Fn) && Fn < F
+                # stash the accepted BB step for the next iteration
+                step_bb = clamp(step, 1e-12, 1e12)
+                prev_μ, prev_λ, prev_Z = μ, λact, Z
+                prev_gμ, prev_gλ, prev_gZ = gμ, gλ, gZ
+                have_prev = true
                 μ, λact, Z, r, rp, F = μn, λn, Zn, rn, rpn, Fn
                 improved = true
                 break
@@ -492,14 +575,10 @@ function optimize!(workspace::SQSDPWorkspace)
         gL = NonconvexCore.value_gradient(_merit, x)[2]
         gL === nothing && (status=:numerical_error; break)
         gL = copy(gL)
-        # materialize the L-BFGS curvature model once per outer iteration
-        # (the sub-solver evaluates the QP objective through AD)
-        Bmat = zeros(n, n)
-        for j in 1:n
-            ej = zeros(n)
-            ej[j] = 1.0
-            Bmat[:, j] .= _hessmatvec(approx, ej)
-        end
+        # Matrix-free curvature action for the QP objective: the sub-solver
+        # gets the value and gradient through CustomGradFunction, so no dense
+        # n×n Hessian matrix is materialized per outer iteration.
+        _bapply = d -> _hessmatvec(approx, d)
         # freeze the linearizations at x
         eq_lin = Tuple{Vector{Float64},Any}[]
         for c in eq_fs
@@ -544,7 +623,10 @@ function optimize!(workspace::SQSDPWorkspace)
         end
         # QP-with-LMI subproblem: merit model, linearized constraints and
         # the trust region intersected with the original box
-        sub = Model(d -> dot(gL, d) + dot(d, Bmat * d) / 2)
+        sub_obj = NonconvexCore.CustomGradFunction(
+            d -> dot(gL, d) + dot(d, _bapply(d)) / 2, d -> gL .+ _bapply(d)
+        )
+        sub = Model(sub_obj)
         dlb = max.(model.box_min .- x, fill(-Δ, n))
         dub = min.(model.box_max .- x, fill(Δ, n))
         addvar!(sub, dlb, dub; init=zeros(n))
@@ -592,7 +674,7 @@ function optimize!(workspace::SQSDPWorkspace)
             m0 = _merit(x)
             mnew = _merit(xnew)
             ared = m0 - mnew
-            pred = -(dot(gL, d) + 0.5 * dot(d, Bmat * d))
+            pred = -(dot(gL, d) + 0.5 * dot(d, _bapply(d)))
             accepted = isfinite(ared) && pred > 0 && ared / pred > η
         end
         if accepted
