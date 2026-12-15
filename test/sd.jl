@@ -50,13 +50,34 @@ end
 
 @testitem "AugLagAlg: logdet nonlinear-rescaling kernels" begin
     using NonconvexAugLagLab, NonconvexSemidefinite, Test, LinearAlgebra
+    ext = Base.get_extension(NonconvexAugLagLab, :NonconvexAugLagLabSDPExt)
+    @test ext !== nothing
+    δ = ext._LOGDET_DELTA
+    # the smooth barrier is finite and continuous across the cone boundary
+    # (a spectral C² extension below λ = δ; no isposdef jump)
+    for λ in (-1.0, 0.0, δ / 2, δ, 10.0)
+        @test isfinite(ext._logdet_barrier_value([λ;;]))
+    end
+    vplus = ext._logdet_barrier_value([1e-12;;])
+    vminus = ext._logdet_barrier_value([-1e-12;;])
+    @test abs(vplus - vminus) < 1e-4
+    # in the barrier region λ ≥ δ it matches -logdet
+    @test ext._logdet_barrier_value([3.0;;]) ≈ -log(3.0)
+    # the logdet implied dual is finite and PSD even at the boundary
+    U = ext._logdet_dual([0.0;;], 10.0)
+    @test all(isfinite, U)
+    @test minimum(eigvals(Symmetric(U))) >= -1e-12
+    # end-to-end: the smooth kernel reaches the constraint boundary (the
+    # modified-barrier fixed point carries the documented O(δ) bias, so the
+    # tolerance is loose)
     m = Model(x -> x[1]^2)
     addvar!(m, [-5.0], [5.0])
     add_sd_constraint!(m, x -> [x[1] - 2.0;;])
     for penalty in (:logdet, :mixed_logdet)
         r = optimize(m, AugLagAlg(), [0.0]; options=AugLagOptions(penalty=penalty))
-        @test abs(r.minimizer[1] - 2.0) < 1e-3
-        @test abs(r.minimum - 4.0) < 1e-3
+        @test abs(r.minimizer[1] - 2.0) < 5e-2
+        @test abs(r.minimum - 4.0) < 2e-1
+        @test r.status == :feasibility_completed
     end
 end
 
@@ -108,10 +129,13 @@ end
     r2 = NonconvexCore.optimize!(ws)
     @test r2.status == :kkt_converged
     @test abs(r2.minimizer[1] - 2.0) < 1e-4
-    # the PSD multiplier was warm-continued (the first solve's converged
-    # dual is 4; the second solve's fscale = 4 rescales the subproblem dual
-    # to 1, and the original-unit effective dual fscale·Z = 4 is reported
-    # through the residual snapshot)
+    # the PSD multiplier was warm-continued AND rescaled by the objective
+    # scale: the first solve's converged dual is 4 (fscale = 1); the second
+    # solve's fscale = 4 rescales the carried dual to 1 (the exact scaled
+    # subproblem dual), and the original-unit effective dual fscale·Z = 4 is
+    # reported through the residual snapshot
+    @test abs(ws.state.fscale - 4.0) < 1e-6
+    @test abs(ws.state.Y[1][1] - 1.0) < 1e-4
     @test norm(ws.state.Y[1] - Y1) > 0.5
     # the combined stationarity vanishes (∇f = 4 cancels the lifted cone
     # contribution fscale·DP(x)·Z = 4·1); raw units are fscale = 4 larger
@@ -138,4 +162,100 @@ end
     @test abs(r.minimizer[1] - 1.0) < 5e-2
     @test abs(r.minimizer[2] - 1.0) < 5e-2
     @test minimum(eigvals(Symmetric(P(r.minimizer)))) >= -1e-5
+end
+
+@testitem "AugLagAlg: sd cone residuals, raw violation and infeasibility scope" begin
+    using NonconvexAugLagLab, NonconvexCore, NonconvexSemidefinite, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_sd_constraint!(m, x -> [x[1] - 2.0;;])
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0])
+    sel = RelaxConstraintSelection(sd=true, eq=false, ineq=false)
+    eq_rel, ineq_rel, sd_rel, _ = NAL._subproblem(vm, sel, nothing)
+    # the raw (unscaled) violation metric includes the relaxed sd blocks
+    @test NAL._raw_violation(vm, eq_rel, ineq_rel, sd_rel, [0.0]) ≈ 2.0
+    @test NAL._raw_violation(vm, eq_rel, ineq_rel, sd_rel, [2.0]) ≈ 0.0
+    # the compatibility wrapper sees the sd selection too
+    @test NAL._raw_violation(vm, sel, [0.0]) ≈ 2.0
+    # an infeasible model whose relaxed eq is satisfied at the iterate must
+    # not be reported :infeasible_stationary (the violation-measure
+    # stationarity test cannot see the sd constraint)
+    mi = Model(x -> x[1]^2)
+    addvar!(mi, [-5.0], [5.0])
+    add_eq_constraint!(mi, x -> x[1] - 0.0)          # x1 = 0
+    add_sd_constraint!(mi, x -> [-1.0 - x[1];;])     # needs x1 ≤ -1: infeasible
+    ri = optimize(mi, AugLagAlg(), [0.0]; options=AugLagOptions(; max_iter=30))
+    @test ri.status != :infeasible_stationary
+    # the logdet kernel reports KKT residuals with its own implied dual
+    # Z = Π(P⁻¹/ρ): at P = 2, ρ = 0.5, Y = [[1;;]] = P⁻¹/ρ the fixed point
+    # residual vanishes; the projected-quadratic dual is Π(Y − ρP) = 0
+    mlog = Model(x -> x[1]^2)
+    addvar!(mlog, [0.5], [5.0])
+    add_sd_constraint!(mlog, x -> [x[1];;])
+    vml, _, _ = NonconvexCore.tovecmodel(mlog, [1.0])
+    eq_l, ineq_l, sd_l, _ = NAL._subproblem(
+        vml, RelaxConstraintSelection(sd=true, eq=false, ineq=false), nothing
+    )
+    ρ = 0.5
+    Y = [[1.0;;]]
+    fl, pl, cl, gl = NAL._sd_kkt(vml, sd_l, [2.0], Y, ρ; penalty=:logdet)
+    @test fl < 1e-10
+    @test pl < 1e-10
+    @test cl ≈ 2.0
+    fq, pq, cq, gq = NAL._sd_kkt(vml, sd_l, [2.0], Y, ρ; penalty=:quadratic)
+    @test cq ≈ 0.0
+    @test pq ≈ 1.0
+    @test fq < 1e-10
+end
+
+@testitem "SQSDP: options validation, box constraints, status and chordal blocks" begin
+    using NonconvexAugLagLab,
+        NonconvexCore,
+        NonconvexSemidefinite,
+        NonconvexIpopt,
+        Test,
+        LinearAlgebra,
+        SparseArrays
+    sub = BarrierAlg(IpoptAlg())
+    so = BarrierOptions(sub_options=IpoptOptions(print_level=0))
+    @test_throws ArgumentError SQSDPOptions(max_iter=-1)
+    @test_throws ArgumentError SQSDPOptions(ρ=0.0)
+    @test_throws ArgumentError SQSDPOptions(Δ0=0.0)
+    @test_throws ArgumentError SQSDPOptions(Δ0=2.0, Δmax=1.0)
+    @test_throws ArgumentError SQSDPOptions(η=1.5)
+    @test_throws ArgumentError SQSDPOptions(ctol=0.0)
+    @test_throws ArgumentError SQSDPOptions(memory=0)
+    @test_throws ArgumentError SQSDPOptions(kkt_tol=0.0)
+    # the result carries a status; default termination is feasibility
+    # completion (the hard linearized constraints pin active iterates to the
+    # boundary where the projected-AL dual map is the identity)
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_sd_constraint!(m, x -> [x[1] - 2.0;;])
+    opts = SQSDPOptions(; max_iter=30, sub_solver=sub, sub_options=so)
+    r = optimize(m, SQSDPAlg(), [3.0]; options=opts)
+    @test abs(r.minimizer[1] - 2.0) < 1e-3
+    @test r.status == :feasibility_completed
+    @test SQSDPResult([0.0], 0.0, nothing, nothing).status == :unknown
+    # original box constraints are respected and enforced in the violation
+    mb = Model(x -> x[1]^2)
+    addvar!(mb, [0.5], [1.0])
+    add_sd_constraint!(mb, x -> [x[1];;])
+    vmb = NonconvexCore.tovecmodel(mb)[1]
+    @test NonconvexAugLagLab._sqsdp_violation(vmb, [-1.0]) ≈ 1.5
+    @test NonconvexAugLagLab._sqsdp_violation(vmb, [0.5]) ≈ 0.0
+    rb = optimize(mb, SQSDPAlg(), [0.75]; options=opts)
+    @test 0.5 - 1e-6 <= rb.minimizer[1] <= 1.0 + 1e-6
+    @test abs(rb.minimizer[1] - 0.5) < 1e-3
+    # chordal-decomposed (block) semidefinite constraint is supported
+    P(x) = [x[1] 0.25 0.0 0.0; 0.25 x[2] 0.25 0.0; 0.0 0.25 x[1] 0.25; 0.0 0.0 0.25 x[2]]
+    mc = Model(x -> (x[1] - 1)^2 + (x[2] - 1)^2)
+    addvar!(mc, [0.0, 0.0], [5.0, 5.0])
+    add_sd_constraint!(mc, P)
+    vm = NonconvexCore.tovecmodel(mc)[1]
+    dm = chordal_decompose(vm, sparse(P(vm.init) .!= 0))
+    rc = optimize(dm, SQSDPAlg(), [2.0, 2.0]; options=opts)
+    @test rc.minimizer ≈ [1.0, 1.0] atol = 1e-2
+    @test minimum(eigvals(Symmetric(P(rc.minimizer)))) >= -1e-5
 end

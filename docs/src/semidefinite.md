@@ -11,26 +11,30 @@ modeled with `add_sd_constraint!`:
 using NonconvexAugLagLab, NonconvexSemidefinite, LinearAlgebra
 
 # min ‖X - A‖²_F s.t. X ⪰ 0 over the lower-triangular entries of X
-A = [2.0 0.5; 0.5 1.0]
-m = Model((x_l, x_d) -> sum(abs2, decompress_symmetric(x_l, x_d) .- A))
-addvar!(m, fill(-5.0, 1), fill(5.0, 1), fill(0.0, 2)) # 1 lower + 2 diagonal entries
-add_sd_constraint!(m, (x_l, x_d) -> decompress_symmetric(x_l, x_d))
-r = optimize(m, AugLagAlg(), [fill(1.0, 1), fill(1.0, 2)])
-X = decompress_symmetric(r.minimizer...)
+A = [2.0 1.5; 1.5 1.0]
+m = Model(x -> sum(abs2, decompress_symmetric(x[1:1], x[2:3]) .- A))
+addvar!(m, fill(-5.0, 3), fill(5.0, 3); init=fill(1.0, 3)) # 1 lower + 2 diagonal entries
+add_sd_constraint!(m, x -> decompress_symmetric(x[1:1], x[2:3]))
+r = optimize(m, AugLagAlg(), fill(1.0, 3))
+X = decompress_symmetric(r.minimizer[1:1], r.minimizer[2:3])
 X  # ≈ the PSD projection of A
 ```
 
 The semidefinite relaxation is controlled like the other constraints
 through [`RelaxConstraintSelection`](@ref): `sd = false` keeps the
 semidefinite constraints hard for the sub-solver, `sd = true` (default
-when relaxing) folds them into the augmented Lagrangian. The multiplier
-update for the `:pbm` and `:mixed` penalty modes also barrier-ifies
-inequality constraints; the semidefinite terms are always handled by the
-projected update. See [Theory](theory.md) for the derivation.
+when relaxing) folds them into the augmented Lagrangian. In the classical
+quadratic mode the projection residual, cone complementarity and
+stationarity enter the KKT residual snapshot (and the `:kkt_converged`
+gate); the experimental `:logdet` / `:mixed_logdet` penalty modes use the
+logdet kernel on the semidefinite blocks instead. See
+[Theory](theory.md) for the derivation.
 
-[`AugLagAlg`](@ref)`()` uses the built-in `QuasiNewtonAlg`, which requires
-every constraint to be relaxed. To keep some constraints hard, pass a
-sub-solver that supports them:
+[`AugLagAlg`](@ref)`()` uses the built-in `QuasiNewtonAlg`, which relaxes
+the constraints into the subproblem objective; kept (non-relaxed)
+equality/inequality constraints are folded into the subproblem objective
+as the smooth `hard_rho` penalty, while kept semidefinite constraints
+require a sub-solver that supports them:
 
 ```julia
 using NonconvexAugLagLab, NonconvexIpopt

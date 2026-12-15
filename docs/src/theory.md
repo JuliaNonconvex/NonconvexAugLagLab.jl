@@ -148,11 +148,11 @@ typically halves the outer count. The depth (2) and weight clamping
 The built-in sub-solver keeps *one* L-BFGS history across the whole outer
 loop (`reset = false`): the sequence of subproblems is a homotopy in
 $\rho$, so the secant pairs of the previous subproblem are excellent
-curvature for the next one. The two-loop base operator is $H_0 = I$
-(the default, re-measured on 0.2.5: slightly better TopOpt objective and
-PGLib case5 feasibility than the diagonal scaling); the **penalty-scaled
-diagonal** $H_0 = (1+\rho)^{-1} I$ remains available as `h0 = :penalty`
-and keeps the first CG steps of each subproblem on the penalty's scale. The memory is a deliberate default of 50. Measured on the
+curvature for the next one. The two-loop base operator (applied in inverse
+form at the bottom of the recursion) is $H_0^{-1} = (1+\rho)^{-1} I$ with the
+default `h0 = :penalty`: the base Hessian scales like the penalty
+($H_0 = (1+\rho) I$), keeping the first steps of each subproblem on the
+penalty's scale; `h0 = :identity` keeps the unscaled $H_0^{-1} = I$. The memory is a deliberate default of 50. Measured on the
 released 0.2.5 code: a small memory (5) is comparable but never better; a
 larger memory (100) leaves the TopOpt stress design essentially unchanged
 (+0.7% objective, +47% time) but materially improves equality-heavy
@@ -170,7 +170,7 @@ when they succeed, $\tau$ shrinks back toward the secant curvature. A
 projected gradient no longer decreases) and restarts it with a relaxed
 tolerance rather than burning the outer budget on a dead solve.
 
-### TRON inner solver (`linesearch = :tron`, *opt-in*)
+### TRON inner solver (`globalization = :tron`, *opt-in*)
 
 As an alternative to the Steihaug–Toint trust-region step, the subproblem
 $\min_{l \le x \le u,\; \lVert d\rVert \le \Delta} g^\top d + \frac12 d^\top B d$
@@ -230,11 +230,10 @@ near-solid, stress-inactive design (objective +0.52 vs −0.24 for the
 classical quadratic mode) and is worse on PGLib case5 (gap 0.15 vs 0.10).
 The classical quadratic mode (`penalty = :quadratic`) remains the default;
 the PBM/mixed modes are options for their barrier-type niche. In [`AugLagAlg`](@ref) the PBM term applies on the
-feasible side while the infeasible side falls back to the classical
-quadratic term — the standard globalization of the barrier domain
-(`penalty = :pbm`, or `:mixed` for quadratic semidefinite terms); the
-infeasible side falls back to the PHR kernel, and both sides join $C^1$
-at $g = 0$.
+feasible side while the infeasible side falls back to the PHR kernel — the
+standard globalization of the barrier domain
+(`penalty = :pbm`, or `:mixed` for quadratic semidefinite terms); both
+sides join $C^1$ at $g = 0$.
 
 ## Projected ALM for semidefinite constraints
 

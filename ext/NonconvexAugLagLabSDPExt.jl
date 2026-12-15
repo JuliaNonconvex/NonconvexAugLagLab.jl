@@ -16,7 +16,7 @@
 module NonconvexAugLagLabSDPExt
 
 using NonconvexAugLagLab
-using NonconvexCore: VecModel, value_gradient
+using NonconvexCore: VecModel, value_gradient, AbstractConstraint
 import NonconvexAugLagLab:
     _sd_violation, _sd_terms, _sd_multiplier_update!, _sd_init, _sd_kkt
 using NonconvexSemidefinite: NonconvexSemidefinite
@@ -26,6 +26,9 @@ using NonconvexSemidefinite: NonconvexSemidefinite, ChainRulesCore
 # loaded; fall back to the single-matrix contract for the registered 0.3.x.
 if isdefined(NonconvexSemidefinite, :_sd_blocks)
     using NonconvexSemidefinite: _sd_blocks, _sd_dims
+    function NonconvexAugLagLab._sd_blocks_hook(c::NonconvexCore.AbstractConstraint, x)
+        return _sd_blocks(c, x)
+    end
 else
     _sd_blocks(c::NonconvexCore.SDConstraint, x) = (c(x),)
     _sd_dims(c::NonconvexCore.SDConstraint) = [c.dim]
@@ -40,11 +43,76 @@ function ChainRulesCore.rrule(::typeof(_sd_logdet), P::AbstractMatrix)
     return y, Δ -> (ChainRulesCore.NoTangent(), Δ .* inv(Matrix(Symmetric(P)))')
 end
 
+# ------------------------------------------------------------------
+# Logdet nonlinear-rescaling kernel (smooth, domain-global)
+# ------------------------------------------------------------------
+# The barrier term (1/ρ) Σᵢ ψ(λᵢ(P)) with ψ(λ) = -log(λ) for λ ≥ δ and a
+# C² quadratic extension below δ (matched in value, first and second
+# derivative at λ = δ), so the kernel is defined and C² on all of Sym(n) —
+# including the PSD cone boundary, where the old isposdef() switch jumped
+# between a divergent barrier and a finite projected term. The extension's
+# slope g(λ) = -ψ'(λ) is positive and bounded by 1/δ:
+#     g(λ) = 1/λ                         (λ ≥ δ)
+#          = 1/δ + (δ - λ)/δ²            (λ < δ)
+# and determines the implied multiplier U = (1/ρ) V diag(g(λ)) Vᵀ, which
+# enters both the multiplier update and the KKT residual hook.
+const _LOGDET_DELTA = 1e-6
+
+function _logdet_barrier_value(P::AbstractMatrix; δ::Real=_LOGDET_DELTA)
+    ev = eigen(Symmetric(P))
+    val = 0.0
+    @inbounds for λ in ev.values
+        if λ >= δ
+            val += -log(λ)
+        else
+            t = δ - λ
+            val += -log(δ) + t / δ + t^2 / (2δ^2)
+        end
+    end
+    return val
+end
+
+function ChainRulesCore.rrule(
+    ::typeof(_logdet_barrier_value), P::AbstractMatrix; δ::Real=_LOGDET_DELTA
+)
+    ev = eigen(Symmetric(P))
+    val = 0.0
+    slopes = similar(ev.values)
+    @inbounds for i in eachindex(ev.values)
+        λ = ev.values[i]
+        if λ >= δ
+            val += -log(λ)
+            slopes[i] = 1 / λ
+        else
+            t = δ - λ
+            val += -log(δ) + t / δ + t^2 / (2δ^2)
+            slopes[i] = 1 / δ + t / δ^2
+        end
+    end
+    # d/dP Σψ(λ) is the symmetric matrix function V diag(ψ'(λ)) Vᵀ
+    G = -(ev.vectors * Diagonal(slopes) * ev.vectors')
+    G = (G + G') / 2
+    return val, Δ -> (ChainRulesCore.NoTangent(), Δ .* G)
+end
+
+# Effective logdet dual U = (1/ρ) V diag(g(λ)) Vᵀ ⪰ 0 (bounded by 1/(ρδ)).
+function _logdet_dual(B::AbstractMatrix, ρ; δ::Real=_LOGDET_DELTA)
+    ev = eigen(Symmetric(B))
+    slopes = similar(ev.values)
+    @inbounds for i in eachindex(ev.values)
+        λ = ev.values[i]
+        slopes[i] = λ >= δ ? 1 / λ : 1 / δ + (δ - λ) / δ^2
+    end
+    U = (ev.vectors * Diagonal(slopes) * ev.vectors') ./ ρ
+    return project_psd((U + U') / 2)
+end
+
 function NonconvexAugLagLab._sd_violation(model::VecModel, i::Int, x::AbstractVector)
     return [psd_infeasibility(B) for B in _sd_blocks(model.sd_constraints.fs[i], x)]
 end
 
 function NonconvexAugLagLab._sd_init(model::VecModel, sd_rel, ρ)
+    isempty(sd_rel) && return nothing
     return [zeros(d, d) for sd in model.sd_constraints.fs[sd_rel] for d in _sd_dims(sd)]
 end
 
@@ -53,12 +121,7 @@ _projected_term(Y, ρ, B) = begin
     (sum(abs2, Z) - sum(abs2, Y)) / (2ρ)
 end
 
-_logdet_term(Y, ρ, B) =
-    if isposdef(Symmetric(B))
-        -(1 / ρ) * _sd_logdet(B) + dot(Y, B)
-    else
-        _projected_term(Y, ρ, B)
-    end
+_logdet_term(Y, ρ, B) = (1 / ρ) * _logdet_barrier_value(B) + dot(Y, B)
 
 function NonconvexAugLagLab._sd_terms(model::VecModel, sd_rel, ρ, x, Y, penalty)
     fns = model.sd_constraints.fs
@@ -83,14 +146,14 @@ function NonconvexAugLagLab._sd_multiplier_update!(
     k = 1
     for i in sd_rel
         for B in _sd_blocks(model.sd_constraints.fs[i], x)
-            Y[k] = if use_logdet && isposdef(Symmetric(B))
-                # Barrier-AL step (experimental): U ← Π(P⁻¹/ρ). Note: at the
-                # fixed point the linear term ⟨U,P⟩ cancels the barrier
-                # gradient exactly (the subproblem reduces to ∇f = 0), which
-                # is why the kernel lands short of the projected quadratic
-                # on the covariance MLE; a proper cone-PBM needs a
-                # growing-weight scalar barrier. Kept experimental.
-                project_psd(inv(Symmetric(B)) / ρ)
+            Y[k] = if use_logdet
+                # Barrier-AL step: the effective dual of the smooth logdet
+                # kernel, U = (1/ρ) V diag(g(λ)) Vᵀ, matching the kernel
+                # derivative (note: at the fixed point the linear term ⟨U,P⟩
+                # cancels the barrier gradient exactly, which is why the
+                # kernel lands short of the projected quadratic on the
+                # covariance MLE — kept experimental).
+                _logdet_dual(B, ρ)
             else
                 project_psd(Y[k] - ρ * B)
             end
@@ -102,12 +165,17 @@ end
 
 # Cone KKT residuals of the relaxed semidefinite constraints: primal
 # infeasibility `psd_infeasibility(B)`, the relative projection residual
-# ‖Y − Π(Y − ρP)‖/max(‖Y‖, 1) of the multiplier fixed point, the
-# complementarity |⟨Z, P(x)⟩| with the effective dual Z = Π(Y − ρP), and
-# the stationarity gradient contribution −∇⟨Z, P(x)⟩ in original units
-# (∇f − DP(x)·Z = 0 for P(x) ⪰ 0; Z held fixed — the effective-dual
-# convention; one reverse pass per block).
-function NonconvexAugLagLab._sd_kkt(model::VecModel, sd_rel, x, Y, ρ)
+# ‖Y − Z‖/max(‖Y‖, 1) of the multiplier fixed point, the complementarity
+# |⟨Z, P(x)⟩| and the stationarity gradient contribution −∇⟨Z, P(x)⟩ in
+# original units (∇f − DP(x)·Z = 0 for P(x) ⪰ 0; Z held fixed — the
+# effective-dual convention; one reverse pass per block). The effective
+# dual Z is the one implied by the active penalty kernel: the projected
+# quadratic Z = Π(Y − ρP) by default, or the smooth logdet kernel's
+# implied dual in the logdet modes (matching the logdet multiplier update).
+function NonconvexAugLagLab._sd_kkt(
+    model::VecModel, sd_rel, x, Y, ρ; penalty::Symbol=:quadratic
+)
+    use_logdet = penalty in (:logdet, :mixed_logdet)
     fns = model.sd_constraints.fs
     feas = 0.0
     proj_resid = 0.0
@@ -118,7 +186,11 @@ function NonconvexAugLagLab._sd_kkt(model::VecModel, sd_rel, x, Y, ρ)
         blocks = _sd_blocks(fns[i], x)
         for (j, B) in enumerate(blocks)
             feas = max(feas, psd_infeasibility(B))
-            Z = project_psd(Y[k] - ρ * B)
+            Z = if use_logdet
+                _logdet_dual(B, ρ)
+            else
+                project_psd(Y[k] - ρ * B)
+            end
             proj_resid = max(proj_resid, norm(Y[k] .- Z) / max(norm(Y[k]), 1.0))
             comp = max(comp, abs(dot(Z, B)))
             gj = value_gradient(z -> begin

@@ -692,20 +692,21 @@ end
     # weight grows and rho stays.
     w_eq = [1.0]
     ρ, η, ω = NonconvexAugLagLab._escalate_penalty!(
-        10.0, 0.5, 1.0, w_eq, Float64[], 1000.0, opts, [1], Int[], eq_fs, ineq_fs, [5.0]
+        10.0, 0.5, 1.0, w_eq, Float64[], opts, [1], Int[], eq_fs, ineq_fs, [5.0]
     )
     @test w_eq[1] == 10.0
     @test ρ == 10.0
-    # global escalation: the weight is at the cap -> rho grows and the
-    # tolerances reset.
+    # global escalation: the weight is at the cap (rho_max/ρ = 1000) -> rho
+    # grows and the tolerances reset.
     ρ2, η2, ω2 = NonconvexAugLagLab._escalate_penalty!(
-        10.0, 0.5, 1.0, [1000.0], Float64[], 1000.0, opts, [1], Int[], eq_fs, ineq_fs, [5.0]
+        10.0, 0.5, 1.0, [1000.0], Float64[], opts, [1], Int[], eq_fs, ineq_fs, [5.0]
     )
     @test ρ2 == 100.0
     # the default schedule is :bm (full 1/ρ reset)
     @test η2 == max(opts.eta0 / ρ2, opts.ctol)
     @test ω2 == max(1 / ρ2, sqrt(eps(Float64)))
-    # the gentler :default schedule is still available
+    # the gentler :default schedule is still available (ρ^-0.9 for η, ρ^-0.1
+    # for ω)
     opts_def = AugLagOptions(;
         rho_init=10.0,
         rho_incr=10.0,
@@ -715,21 +716,19 @@ end
         outer_schedule=:default,
     )
     ρ3, η3, ω3 = NonconvexAugLagLab._escalate_penalty!(
-        10.0,
-        0.5,
-        1.0,
-        [1000.0],
-        Float64[],
-        1000.0,
-        opts_def,
-        [1],
-        Int[],
-        eq_fs,
-        ineq_fs,
-        [5.0],
+        10.0, 0.5, 1.0, [1000.0], Float64[], opts_def, [1], Int[], eq_fs, ineq_fs, [5.0]
     )
-    @test η3 == max(opts_def.eta0 / ρ3^0.1, opts_def.ctol)
+    @test η3 == max(opts_def.eta0 / ρ3^0.9, opts_def.ctol)
     @test ω3 == max(1 / ρ3^0.1, sqrt(eps(Float64)))
+    # the weight cap follows the CURRENT penalty: at ρ = 1e3 the cap is
+    # rho_max/ρ = 10, so a weight of 10 is at the cap and ρ escalates; the
+    # weights are re-capped so ρ·w never exceeds rho_max.
+    w4 = [10.0]
+    ρ4, η4, ω4 = NonconvexAugLagLab._escalate_penalty!(
+        1.0e3, 0.5, 1.0, w4, Float64[], opts, [1], Int[], eq_fs, ineq_fs, [5.0]
+    )
+    @test ρ4 == 1.0e4
+    @test ρ4 * w4[1] <= 1.0e4 + 1e-9
 end
 
 @testitem "AugLagAlg: elastic quadratic inequality term" begin
@@ -1577,4 +1576,330 @@ end
     # the rank-deficient Jacobian must not produce NaN multipliers
     @test all(isfinite, r.minimizer)
     @test abs(sum(r.minimizer) - 1) < 1e-4
+end
+
+@testitem "AugLagAlg: KKT residual snapshot uses the pre-update multiplier state" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    # High penalty amplifies the ρ·c̃ term: evaluating the residuals with the
+    # post-update multipliers would double-count it (stat ≈ ρ·viol instead
+    # of the true stationarity residual).
+    m = Model(x -> sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
+    ws = Workspace(
+        vm,
+        AugLagAlg(),
+        x0;
+        options=AugLagOptions(; rho_init=1e6, rho_max=1e6, max_iter=100),
+    )
+    r = NonconvexCore.optimize!(ws)
+    @test r.status == :kkt_converged
+    @test norm(r.minimizer - [0.5, 0.5]) < 1e-6
+    # the reported stationarity is the true one (≈ 1e-11), not the
+    # double-counted ρ·c̃ contribution (≈ 2e-2 before the snapshot fix)
+    @test ws.state.residuals.stat_scaled < 1e-8
+    # the stored multiplier is the effective one: μ_orig = fscale·y/s
+    y = ws.state.y[1][1]
+    s = ws.state.scales[1]
+    @test abs(ws.state.fscale * y / s - (-1.0)) < 1e-5
+end
+
+@testitem "AugLagAlg: weights are copied and never aliased across kinds" begin
+    using NonconvexAugLagLab, Test
+    const NAL = NonconvexAugLagLab
+    w = [2.0]
+    a = NAL._unit_weights(w, 1:1)
+    b = NAL._unit_weights(w, 1:1)
+    @test a == w
+    @test a !== w && a !== b
+    a[1] = 7.0
+    @test w == [2.0]
+    @test_throws ArgumentError NAL._unit_weights([0.0], 1:1)
+    @test_throws ArgumentError NAL._unit_weights([NaN], 1:1)
+    @test_throws ArgumentError NAL._unit_weights([1.0], 1:2)
+    # relaxed-index selection validation
+    @test_throws ArgumentError NAL._relaxed_indices([0], 2)
+    @test_throws ArgumentError NAL._relaxed_indices([3], 2)
+    @test_throws ArgumentError NAL._relaxed_indices([1, 1], 2)
+end
+
+@testitem "AugLagAlg: adaptive sub_tol_schedule is active with default sub_options" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    mn = Model(x -> (x[1] - 1)^2 + (x[2] - 2)^2 + 3 * sin(x[1] * x[2]))
+    addvar!(mn, [-3.0, -3.0], [4.0, 4.0])
+    add_eq_constraint!(mn, x -> x[1]^2 + x[2] - 3)
+    add_ineq_constraint!(mn, x -> x[1] * x[2] - 1.5)
+    x0 = [0.5, 0.5]
+    r_def = optimize(mn, AugLagAlg(), x0; options=AugLagOptions(max_iter=60))
+    r_nt = optimize(
+        mn,
+        AugLagAlg(),
+        x0;
+        options=AugLagOptions(
+            max_iter=60, sub_options=(; max_iter=800, globalization=:trustregion)
+        ),
+    )
+    r_fixed = optimize(
+        mn,
+        AugLagAlg(),
+        x0;
+        options=AugLagOptions(
+            max_iter=60, sub_options=(; max_iter=800, tol=1e-8, globalization=:trustregion)
+        ),
+    )
+    # default sub_options and an explicit named tuple without `tol` both use
+    # the schedule; an explicit tol=1e-8 overrides it and changes the path
+    @test r_def.minimizer == r_nt.minimizer
+    @test r_def.minimizer != r_fixed.minimizer
+end
+
+@testitem "AugLagAlg: warm continuation rescales multipliers by the objective scale" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    # first solve: fscale = 1 (f(0) = 0), μ = -1
+    m1 = Model(x -> x[1])
+    addvar!(m1, [-5.0], [5.0])
+    add_eq_constraint!(m1, x -> x[1] - 1)
+    vm1, x1, _ = NonconvexCore.tovecmodel(m1, [0.0])
+    ws1 = Workspace(vm1, AugLagAlg(), x1; options=AugLagOptions(; max_iter=60))
+    r1 = NonconvexCore.optimize!(ws1)
+    @test r1.status == :kkt_converged
+    @test ws1.state.fscale == 1.0
+    # second solve: the same problem with an offset +100 (fscale = 101); the
+    # warm-carried multipliers must rescale by fscale_old/fscale_new
+    m2 = Model(x -> x[1] + 100)
+    addvar!(m2, [-5.0], [5.0])
+    add_eq_constraint!(m2, x -> x[1] - 1)
+    vm2, x2, _ = NonconvexCore.tovecmodel(m2, [0.0])
+    ws2 = Workspace(
+        vm2, AugLagAlg(), x2; options=AugLagOptions(; warm_continue=true, max_iter=60)
+    )
+    ws2.state = ws1.state
+    r2 = NonconvexCore.optimize!(ws2)
+    @test r2.status == :kkt_converged
+    @test abs(r2.minimizer[1] - 1.0) < 1e-5
+    @test ws2.state.fscale ≈ 101.0 atol = 1e-6
+    # y is in scaled-objective units: μ = fscale·y/s = -1
+    @test abs(ws2.state.fscale * ws2.state.y[1][1] / ws2.state.scales[1] + 1.0) < 1e-4
+end
+
+@testitem "AugLagAlg: warm continuation validates group dimensions and configuration" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    m1 = Model(x -> sum(x .^ 2))
+    addvar!(m1, [-3.0, -3.0], [3.0, 3.0])
+    add_ineq_constraint!(m1, x -> [x[1] - 1.0])
+    vm1, x1, _ = NonconvexCore.tovecmodel(m1, [0.0, 0.0])
+    ws1 = Workspace(
+        vm1, AugLagAlg(), x1; options=AugLagOptions(; warm_continue=true, max_iter=30)
+    )
+    r1 = NonconvexCore.optimize!(ws1)
+    @test r1.status == :kkt_converged
+    # same group count but a different group dimension: cold start, no crash
+    m2 = Model(x -> sum(x .^ 2))
+    addvar!(m2, [-3.0, -3.0], [3.0, 3.0])
+    add_ineq_constraint!(m2, x -> [x[1] - 1.0, x[2] - 1.0])
+    vm2, x2, _ = NonconvexCore.tovecmodel(m2, [0.0, 0.0])
+    ws2 = Workspace(
+        vm2, AugLagAlg(), x2; options=AugLagOptions(; warm_continue=true, max_iter=30)
+    )
+    ws2.state = ws1.state
+    r2 = NonconvexCore.optimize!(ws2)
+    @test r2.status == :kkt_converged
+    @test norm(r2.minimizer) < 1e-3
+    # a curvature change forces a cold start (the carried approximation is
+    # of another type)
+    m3 = Model(x -> sum(x .^ 2))
+    addvar!(m3, [-3.0, -3.0], [3.0, 3.0])
+    add_ineq_constraint!(m3, x -> [x[1] - 1.0])
+    vm3, x3, _ = NonconvexCore.tovecmodel(m3, [0.0, 0.0])
+    ws3 = Workspace(
+        vm3,
+        AugLagAlg(),
+        x3;
+        options=AugLagOptions(; warm_continue=true, max_iter=30, curvature=:sr1),
+    )
+    ws3.state = ws1.state
+    r3 = NonconvexCore.optimize!(ws3)
+    @test r3.status == :kkt_converged
+    @test ws3.state.approx isa LimitedMemorySR1Approx
+end
+
+@testitem "AugLagAlg: kept-hard stationarity residual is lifted by fscale" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    sel = RelaxConstraintSelection(eq=false, ineq=false, sd=true)
+    m = Model(x -> 100 * (x[1] - 0.5)^2)
+    addvar!(m, [-5.0], [5.0])
+    add_eq_constraint!(m, x -> x[1] - 1.0)
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0])
+    ws = Workspace(
+        vm,
+        AugLagAlg(),
+        x0;
+        options=AugLagOptions(; relaxed=sel, hard_rho=1e7, max_iter=200, stop_kkt=false),
+    )
+    r = NonconvexCore.optimize!(ws)
+    @test r.status == :feasibility_completed
+    @test abs(r.minimizer[1] - 1.0) < 1e-4
+    # fscale = 25 and the hard-penalty multiplier fscale·hard_rho·c cancels
+    # the objective gradient: the reported stationarity is ≈ 0
+    @test ws.state.fscale ≈ 25.0
+    @test ws.state.residuals.stat_raw < 1e-5
+end
+
+@testitem "AugLagAlg: residual snapshot, box violation, raw metric and rho history" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    m = Model(x -> sum(x .^ 2))
+    addvar!(m, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m, x -> x[1] + x[2] - 1)
+    add_ineq_constraint!(m, x -> [x[1] - 0.9], [0.0])
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [0.0, 0.0])
+    sel = RelaxConstraintSelection(sd=false)
+    eq_rel, ineq_rel, sd_rel, sub0 = NAL._subproblem(vm, sel, nothing)
+    # box violation is detected by the residual evaluator
+    kkt = NAL._kkt_residuals(
+        vm,
+        eq_rel,
+        ineq_rel,
+        sd_rel,
+        sub0.eq_constraints,
+        sub0.ineq_constraints,
+        Int[],
+        [vm.eq_constraints.fs[1]],
+        [vm.ineq_constraints.fs[1]],
+        [-5.5, 1.5],
+        [[-1.0]],
+        [[0.0]],
+        nothing,
+        [1.0, 1.0],
+        1.0,
+        [1.0],
+        [1.0],
+        1.0,
+        1e3;
+        kept_penalty=true,
+    )
+    @test kkt.box_viol ≈ 0.5
+    # kept constraints enter the raw violation metric when passed
+    x = [2.0, -0.5]
+    @test NAL._raw_violation(vm, eq_rel, ineq_rel, sd_rel, x) ≈ 1.1
+    m2 = Model(x -> sum(x .^ 2))
+    addvar!(m2, [-5.0, -5.0], [5.0, 5.0])
+    add_eq_constraint!(m2, x -> x[1] + x[2] - 1)
+    add_ineq_constraint!(m2, x -> x[1] - 0.9)
+    add_ineq_constraint!(m2, x -> 2.0 - x[2])
+    vm2, _, _ = NonconvexCore.tovecmodel(m2, [0.0, 0.0])
+    sel2 = RelaxConstraintSelection(eq=true, ineq=[1], sd=false)
+    eq2, ineq2, sd2, sub2 = NAL._subproblem(vm2, sel2, nothing)
+    @test length(sub2.ineq_constraints.fs) == 1
+    x2 = [0.5, 0.5]
+    v_with_kept = NAL._raw_violation(
+        vm2,
+        eq2,
+        ineq2,
+        sd2,
+        x2;
+        kept_eq=sub2.eq_constraints.fs,
+        kept_ineq=sub2.ineq_constraints.fs,
+    )
+    @test v_with_kept ≈ 1.5
+    # rho_history records every recorded outer iteration
+    ws = Workspace(
+        vm,
+        AugLagAlg(),
+        x0;
+        options=AugLagOptions(; max_iter=4, keep_all=true, stop_kkt=false),
+    )
+    r = NonconvexCore.optimize!(ws)
+    @test length(ws.state.ρ_history) == length(r.trajectory)
+    # kept-hard feasibility is part of the completion gate: a kept constraint
+    # that cannot be satisfied prevents the feasibility completion
+    m3 = Model(x -> (x[1] - 1)^2)
+    addvar!(m3, [-5.0], [5.0])
+    add_ineq_constraint!(m3, x -> 1.0 - x[1])   # relaxed: x1 >= 1
+    add_eq_constraint!(m3, x -> x[1] - 2.0)     # kept hard: x1 = 2
+    vm3, x3, _ = NonconvexCore.tovecmodel(m3, [1.5])
+    sel3 = RelaxConstraintSelection(eq=false, ineq=true, sd=false)
+    ws3 = Workspace(
+        vm3,
+        AugLagAlg(),
+        x3;
+        options=AugLagOptions(; relaxed=sel3, hard_rho=1e-2, max_iter=5, stop_kkt=false),
+    )
+    r3 = NonconvexCore.optimize!(ws3)
+    @test ws3.state.residuals.hard_feas_raw > 1e-3
+    @test r3.status != :feasibility_completed
+end
+
+@testitem "AugLagAlg: box_barrier bound push stays inside narrow boxes" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    m = Model(x -> (x[1] - 1e-5)^2)
+    addvar!(m, [0.0], [1e-5])
+    r = optimize(
+        m,
+        AugLagAlg(),
+        [0.0];
+        options=AugLagOptions(; box_barrier=true, max_iter=20, stop_kkt=false),
+    )
+    @test all(isfinite, r.minimizer)
+    @test 0.0 <= r.minimizer[1] <= 1e-5
+end
+
+@testitem "AugLagAlg: split-secant penalty gradient follows the current rho" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    c = x -> [x[1] - 1.0]
+    ρref = Ref(10.0)
+    g = NAL._penalty_gradient([c], Function[], [1.0], Float64[], ρref, nothing)
+    @test g([2.0]) ≈ [10.0]
+    ρref[] = 100.0
+    @test g([2.0]) ≈ [100.0]
+    # in the PHR λ-aware form the activity set follows the current rho:
+    # λ = 5, g = -0.5 → active at ρ=4 (λ + ρg = 3 > 0) with gradient
+    # ρ w g ∇g = 4·(-0.5) = -2, inactive at ρ=12 (λ + ρg = -1 ≤ 0)
+    λ = [[5.0]]
+    ρref[] = 4.0
+    gp = NAL._penalty_gradient(Function[], [c], Float64[], [1.0], ρref, λ)
+    @test gp([0.5]) ≈ [-2.0]
+    ρref[] = 12.0
+    @test gp([0.5]) == [0.0]
+end
+
+@testitem "AugLagAlg: option and helper validation" begin
+    using NonconvexAugLagLab, NonconvexCore, Test
+    const NAL = NonconvexAugLagLab
+    @test_throws ArgumentError AugLagOptions(rho_max=1.0, rho_init=10.0)
+    @test_throws ArgumentError AugLagOptions(ctol=0.0)
+    @test_throws ArgumentError AugLagOptions(eta0=0.0)
+    @test_throws ArgumentError AugLagOptions(omega0=-1.0)
+    @test_throws ArgumentError AugLagOptions(max_iter=-1)
+    @test_throws ArgumentError AugLagOptions(memory=-1)
+    @test_throws ArgumentError AugLagOptions(elastic_mu=0.0)
+    # diagonal preconditioner entries must be positive and finite
+    @test_throws ArgumentError DiagonalPreconditioner([0.0, 1.0])
+    @test_throws ArgumentError DiagonalPreconditioner([-1.0, 1.0])
+    @test_throws ArgumentError DiagonalPreconditioner([NaN])
+    # CG guards nonpositive curvature instead of dividing by zero
+    y = zeros(1)
+    NAL._cg_solve!(yk -> yk, A -> [0.0], [1.0])
+    @test all(isfinite, y)
+    # _init_multipliers evaluates the constraint shapes at the given point
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_eq_constraint!(m, x -> x[1] - 1)
+    vm, _, _ = NonconvexCore.tovecmodel(m, [0.0])
+    y0, λ0 = NAL._init_multipliers(vm, RelaxConstraintSelection(sd=false), [0.75])
+    @test length(y0) == 1 && length(y0[1]) == 1 && isempty(λ0)
+    # auto_rho_init balances the SCALED objective gradient: fscale = 50,
+    # scaled gradient ‖∇(f/50)‖ = 2 at x0, violation 1 → ρ = 2
+    ma = Model(x -> 100 * (x[1] - 0.5)^2 + 25)
+    addvar!(ma, [-5.0], [5.0])
+    add_eq_constraint!(ma, x -> x[1] - 1)
+    vma, xa, _ = NonconvexCore.tovecmodel(ma, [0.0])
+    wsa = NAL.Workspace(
+        vma, AugLagAlg(), xa; options=AugLagOptions(; auto_rho_init=true, max_iter=2)
+    )
+    NonconvexCore.optimize!(wsa)
+    @test wsa.state.fscale ≈ 50.0
+    @test wsa.state.ρ ≈ 2.0 atol = 1e-3
 end
