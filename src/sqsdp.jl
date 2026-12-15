@@ -90,7 +90,7 @@ The result of an [`SQSDPAlg`](@ref) optimization: `minimizer`, `minimum`, the
 (`nothing`) sub-solver `results`, `trajectory` (when `keep_all = true`) and
 `status` — the termination reason (`:kkt_converged` by default,
 `:feasibility_completed` with `stop_kkt = false`, `:iteration_limit`,
-`:numerical_error`).
+`:numerical_error`) and `convstate` (a `ConvergenceState` snapshot).
 """
 struct SQSDPResult{TM1,TM2,R,TR,C} <: AbstractResult
     minimizer::TM1
@@ -293,7 +293,7 @@ function _sqsdp_dual_recovery!(
                     NonconvexCore.value_gradient(
                         z -> begin
                             M = Matrix(_sd_blocks_hook(sd_fs[i], z)[bi])
-                            2 * M[ii, jj]
+                            M[ii, jj] + M[jj, ii]
                         end, x
                     )[2]
                 catch
@@ -306,10 +306,8 @@ function _sqsdp_dual_recovery!(
         return grads
     end
     basis_grads = Vector{Any}(undef, nb)
-    for b in 1:nb
-        i, bi = owners[b]
-        basis_grads[b] = _block_basis_grads(i, bi)
-    end
+    fill!(basis_grads, nothing)
+    basis_tried = falses(nb)
     function _block_dot_val(Zb, i, bi, z)
         M = _block_at(i, bi, z)
         M === nothing && return nothing
@@ -351,6 +349,11 @@ function _sqsdp_dual_recovery!(
         for b in 1:nb
             Zb = Zlist[b]
             any(!iszero, Zb) || continue
+            if basis_grads[b] === nothing && !basis_tried[b]
+                i, bi = owners[b]
+                basis_tried[b] = true
+                basis_grads[b] = _block_basis_grads(i, bi)
+            end
             bg = basis_grads[b]
             if bg !== nothing
                 d = size(Zb, 1)
@@ -365,7 +368,7 @@ function _sqsdp_dual_recovery!(
                     end
                     k += 1
                     for jj in (ii + 1):d
-                        c = Zb[ii, jj]
+                        c = 0.5 * (Zb[ii, jj] + Zb[jj, ii])
                         if c != 0.0
                             gk = bg[k]
                             for p in 1:n
@@ -776,7 +779,8 @@ function optimize!(workspace::SQSDPWorkspace)
         accepted = false
         xnew = x .+ d0
         d = d0
-        m0 = _merit(x)
+        m0 = Inf
+        m0_ready = false
         # Backtrack along the trial direction for both strict PSD interiority
         # and the AL merit ratio (a projected/Armijo line search instead of
         # rejecting every step whose full-step ratio is too small).
@@ -784,6 +788,10 @@ function optimize!(workspace::SQSDPWorkspace)
             xnew = x .+ αstep .* d0
             interior = nsd == 0 || _sqsdp_strictly_feasible(model, xnew)
             if interior
+                if !m0_ready
+                    m0 = _merit(x)
+                    m0_ready = true
+                end
                 dt = αstep .* d0
                 mnew = _merit(xnew)
                 ared = m0 - mnew
@@ -845,13 +853,11 @@ function optimize!(workspace::SQSDPWorkspace)
         !isfinite(final_kkt.stat_scaled)
         status = :numerical_error
     end
-    workspace.state = (x=copy(x), y, λ, Y, status=status, residuals=final_kkt, Δ=Δ)
+    result_conv = _result_convstate(status, final_kkt, ctol)
+    workspace.state = (
+        x=copy(x), y, λ, Y, status=status, residuals=final_kkt, convstate=result_conv, Δ=Δ
+    )
     return SQSDPResult(
-        copy(x),
-        fmin,
-        nothing,
-        keep_all ? trajectory : nothing,
-        status,
-        _result_convstate(status, final_kkt, ctol),
+        copy(x), fmin, nothing, keep_all ? trajectory : nothing, status, result_conv
     )
 end

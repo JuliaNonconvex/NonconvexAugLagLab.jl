@@ -238,6 +238,21 @@
     constructors retained); restoration fallback reuses perturbation
     buffers.
 
+- **Final robustness cleanup**:
+  - PBM barrier/multiplier evaluation guards overflow for tiny multipliers
+    (`log1p`/`0*Inf`), and adaptive PBM clamps with valid
+    `min(1e-2, ρw) ≤ ρw` bounds.
+  - SQSDP basis gradients use `M[i,j] + M[j,i]` (symmetric/exact for
+    non-symmetric block evaluations), are built lazily only for blocks that
+    become nonzero, and defer `_merit(x)` until an interior trial exists.
+  - `convstate.kkt_residual` reports the worst active KKT component
+    (stationarity, complementarity, cone residuals), and workspace states
+    expose the same `convstate` object as the result.
+  - TRON counts repeated non-finite trial rejections and exits instead of
+    consuming the full iteration budget.
+  - Removed the now-unused `feas_tol` KKT-evaluator argument; relaxed raw
+    feasibility uses the cached scaled values; SQSDP result docs updated.
+
 ## 0.5.1
 
 - Docs: the logo now appears only in the sidebar, not in the page body.

@@ -47,3 +47,8 @@ options = AugLagOptions(
 )
 r = optimize(m, alg, [0.0, 0.0], options = options)
 ```
+
+
+`SQSDPResult` carries the termination `status` and a `convstate`
+(`ConvergenceState`) snapshot alongside `minimizer`/`minimum`; `keep_all =
+true` stores the iteration trajectory.

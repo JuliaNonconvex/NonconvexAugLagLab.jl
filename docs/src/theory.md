@@ -229,7 +229,10 @@ $u_i^{k+1} = u_i^k/(1 - r_i g_i/u_i)$ (PHR on the infeasible side)
 therefore uses exactly the kernel derivative, and the effective multiplier
 decreases quadratically on strictly feasible rows toward zero — no
 clipping or active-set pruning heuristic is needed, and the kernel is
-defined for all $g$ without a singularity on the feasible side. Re-measured
+defined for all $g$ without a singularity on the feasible side. (For an
+inactive multiplier $u=0$ the feasible branch is identically zero while the
+infeasible PHR branch has curvature $r$; the second derivative therefore
+jumps at $g=0$, as in the PHR active-set kink.) Re-measured
 on the released 0.2.5 code the PBM mode is *not* suited to the TopOpt
 local-stress benchmark: it converges to a near-solid, stress-inactive
 design (objective +0.52 vs −0.24 for the classical quadratic mode) and is

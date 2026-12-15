@@ -968,9 +968,19 @@ end
 # QuasiNewton driver builds its own step-based ConvergenceState).
 function _result_convstate(status::Symbol, kkt, ctol::Real)
     cs = ConvergenceState{Float64}()
-    cs.kkt_residual = kkt.stat_scaled
-    cs.ipopt_residual = kkt.stat_scaled
+    res = abs(kkt.stat_scaled)
+    for key in (:comp_scaled, :sd_comp, :sd_proj_resid)
+        if hasproperty(kkt, key)
+            v = getproperty(kkt, key)
+            isfinite(v) && (res = max(res, abs(v)))
+        end
+    end
+    cs.kkt_residual = res
+    cs.ipopt_residual = res
     infeas = max(kkt.feas_scaled, kkt.box_viol)
+    if hasproperty(kkt, :hard_feas_raw) && isfinite(kkt.hard_feas_raw)
+        infeas = max(infeas, kkt.hard_feas_raw)
+    end
     cs.infeas = infeas
     cs.x_converged = false
     cs.fabs_converged = false
@@ -1110,9 +1120,30 @@ function _pbm_barrier(g, u, r)
     for i in eachindex(g)
         ui = u[i]
         ui > 0 || continue
-        s += -(ui * ui / r) * log1p(-r * g[i] / ui)
+        t = -r * g[i] / ui
+        if isnan(t)
+            return NaN
+        elseif !isfinite(t)
+            # t overflowed to +Inf: the true contribution is below Float64
+            # resolution (u² log(t)/r -> 0 as u -> 0); avoid 0 * Inf
+            continue
+        end
+        s += -(ui * ui / r) * log1p(t)
     end
     return s
+end
+
+# PBM feasible-side effective multiplier (kernel derivative):
+# u/(1 - r g / u), with the same overflow guard as _pbm_barrier.
+function _pbm_multiplier(u::Real, g::Real, r::Real)
+    u > 0 || return 0.0
+    t = -r * g / u
+    if isnan(t)
+        return NaN
+    elseif !isfinite(t)
+        return 0.0
+    end
+    return u / (1 + t)
 end
 
 function _unit_weights(weights, indices)
@@ -1720,7 +1751,6 @@ function _kkt_residuals(
     kept_penalty::Bool=true,
     penalty::Symbol=:quadratic,
     b_ineq=nothing,
-    feas_tol::Real=0.0,
     eqvals=nothing,
     ineqvals=nothing,
 )
@@ -1740,12 +1770,20 @@ function _kkt_residuals(
     end
     feas_raw = 0.0
     for (k, i) in enumerate(eq_rel)
-        feas_raw = max(feas_raw, norm(_vecval(model.eq_constraints.fs[i](x)), Inf))
+        raw = if use_eqvals
+            eqvals[k] .* scales[k]
+        else
+            _vecval(model.eq_constraints.fs[i](x))
+        end
+        feas_raw = max(feas_raw, norm(raw, Inf))
     end
     for (k, i) in enumerate(ineq_rel)
-        feas_raw = max(
-            feas_raw, norm(max.(_vecval(model.ineq_constraints.fs[i](x)), 0.0), Inf)
-        )
+        raw = if use_ineqvals
+            ineqvals[k] .* scales[neq + k]
+        else
+            _vecval(model.ineq_constraints.fs[i](x))
+        end
+        feas_raw = max(feas_raw, norm(max.(raw, 0.0), Inf))
     end
     for i in sd_rel
         feas_raw = max(feas_raw, norm(_sd_violation(model, i, x), Inf))
@@ -1798,8 +1836,7 @@ function _kkt_residuals(
             μ̃ = similar(g̃)
             @inbounds for j in eachindex(g̃)
                 if g̃[j] <= 0
-                    u = λ[k][j]
-                    μ̃[j] = u > 0 ? u / (1 - r_eff * g̃[j] / u) : 0.0
+                    μ̃[j] = _pbm_multiplier(λ[k][j], g̃[j], r_eff)
                 else
                     μ̃[j] = max(0.0, λ[k][j] + r_eff * g̃[j])
                 end
@@ -3557,8 +3594,7 @@ function optimize!(workspace::AugLagWorkspace)
                     # same effective penalty.
                     @inbounds for j in eachindex(g)
                         if g[j] <= 0
-                            u = λ[k][j]
-                            λ[k][j] = u > 0 ? u / (1 - r_eff * g[j] / u) : 0.0
+                            λ[k][j] = _pbm_multiplier(λ[k][j], g[j], r_eff)
                         else
                             λ[k][j] = max(0.0, λ[k][j] + r_eff * g[j])
                         end
@@ -3578,10 +3614,10 @@ function optimize!(workspace::AugLagWorkspace)
                         gf = λ[k][feas] .* g[feas]
                         θ = sum(abs, gf) / length(gf)
                         θ_target = min(1e-2, max(kkt_tol, 1e-8))
+                        hi = ρ * w
+                        lo = min(1e-2, hi)
                         b_ineq[k] = clamp(
-                            b_ineq[k] * clamp(θ_target / max(θ, 1e-12), 0.5, 2.0),
-                            1e-2,
-                            ρ * w,
+                            b_ineq[k] * clamp(θ_target / max(θ, 1e-12), 0.5, 2.0), lo, hi
                         )
                     end
                 end
@@ -3769,7 +3805,6 @@ function optimize!(workspace::AugLagWorkspace)
                 else
                     nothing
                 end,
-                feas_tol=ctol,
                 eqvals=eqvals_acc,
                 ineqvals=ineqvals_acc,
             )
@@ -3893,7 +3928,6 @@ function optimize!(workspace::AugLagWorkspace)
             else
                 nothing
             end,
-            feas_tol=ctol,
         )
     else
         _kkt_residuals(
@@ -3923,7 +3957,6 @@ function optimize!(workspace::AugLagWorkspace)
             else
                 nothing
             end,
-            feas_tol=ctol,
             eqvals=eqvals_acc,
             ineqvals=ineqvals_acc,
         )
@@ -3977,6 +4010,7 @@ function optimize!(workspace::AugLagWorkspace)
         else
             :iteration_limit
         end
+    result_conv = _result_convstate(status, final_kkt, ctol)
     workspace.state = (
         n=n,
         m_eq=m_eq,
@@ -4007,6 +4041,7 @@ function optimize!(workspace::AugLagWorkspace)
         approx=qn_approx,
         status=status,
         residuals=final_kkt,
+        convstate=result_conv,
         iter=length(trajectory),
         ρ_history=copy(ρ_history),
     )
@@ -4016,7 +4051,7 @@ function optimize!(workspace::AugLagWorkspace)
         nothing,
         keep_all ? trajectory : nothing,
         status,
-        _result_convstate(status, final_kkt, ctol),
+        result_conv,
     )
 end
 

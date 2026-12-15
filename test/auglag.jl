@@ -2065,7 +2065,6 @@ end
         kept_penalty=false,
         penalty=:pbm,
         b_ineq=nothing,
-        feas_tol=1e-6,
     )
     g = -5e-7
     μ_expect = 0.5 / (1 - 10.0 * g / 0.5)
@@ -2106,4 +2105,39 @@ end
     NAL.update!(comp, [0.5, 0.0], y2)
     @test qn.ys[1] == y1
     @test qn.ys[2] == y2
+end
+
+@testitem "AugLagAlg: PBM numerical guards and convstate worst residual" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # overflow-safe tiny-multiplier evaluation
+    @test isfinite(NAL._pbm_barrier([-1e200], [1e-200], 10.0))
+    @test NAL._pbm_multiplier(1e-200, -1e200, 10.0) == 0.0
+    @test NAL._pbm_multiplier(0.0, -1.0, 10.0) == 0.0
+    # adaptive PBM with a small penalty does not invert the clamp bounds
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_ineq_constraint!(m, x -> x[1] - 1.0)
+    r = optimize(
+        m,
+        AugLagAlg(),
+        [0.0];
+        options=AugLagOptions(;
+            max_iter=20, rho_init=1e-3, rho_max=1.0, penalty=:pbm, pbm_adaptive=true
+        ),
+    )
+    @test isfinite(r.minimum)
+    # convstate.kkt_residual is the worst active KKT component
+    kkt = (
+        stat_scaled=1e-8,
+        comp_scaled=0.2,
+        sd_comp=0.05,
+        sd_proj_resid=0.3,
+        feas_scaled=0.0,
+        box_viol=0.0,
+        hard_feas_raw=0.0,
+    )
+    cs = NAL._result_convstate(:iteration_limit, kkt, 1e-6)
+    @test cs.kkt_residual ≈ 0.3
+    @test cs.infeas == 0.0
 end

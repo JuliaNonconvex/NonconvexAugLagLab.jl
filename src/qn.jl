@@ -1193,6 +1193,7 @@ function optimize!(workspace::QuasiNewtonWorkspace)
     last_df = Inf
     f_increased = false
     tron_status = :unknown
+    tron_invalid_trials = 0
     for iter in 1:optimizer.max_iter
         counter[] += 1
         d = similar(x)
@@ -1241,7 +1242,13 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             fnew = fobj(xnew)
             if !isfinite(fnew)
                 # non-finite trial (domain boundary/blow-up): reject the
-                # step, shrink the trust region and keep the iterate
+                # step, shrink the trust region and keep the iterate; stop
+                # after repeated invalid trials instead of burning the budget
+                tron_invalid_trials += 1
+                if tron_invalid_trials >= 10
+                    tron_status = :numerical_error
+                    break
+                end
                 Δ = max(Δ / 2, 1e-10)
                 τ = optimizer.levenberg ? min(τ * 2, 1e4) : 0.0
                 continue
@@ -1254,10 +1261,16 @@ function optimize!(workspace::QuasiNewtonWorkspace)
             if !isfinite(pred)
                 # non-finite model curvature: treat like a rejected step and
                 # shrink the region instead of letting NaN poison the update
+                tron_invalid_trials += 1
+                if tron_invalid_trials >= 10
+                    tron_status = :numerical_error
+                    break
+                end
                 Δ = max(Δ / 2, 1e-10)
                 τ = optimizer.levenberg ? min(τ * 2, 1e4) : 0.0
                 continue
             end
+            tron_invalid_trials = 0
             # a nonpositive model decrease means the model offers no descent
             # (stationary or degenerate model): exit instead of spinning
             if pred <= 0
