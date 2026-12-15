@@ -15,8 +15,16 @@ end
 # (no hard-coded field list, and the user's options object is not mutated).
 function NonconvexAugLagLab._set_sub_tol(alg, o::MMAOptions, tol)
     o2 = deepcopy(o)
-    setfield!(o2, :tol, _mma_tol(tol))
-    return o2
+    newtol = _mma_tol(tol)
+    if newtol isa typeof(o.tol)
+        setfield!(o2, :tol, newtol)
+        return o2
+    end
+    # Fallback for a user-supplied Tolerance with a different concrete field
+    # parameterization: rebuild the options via the field list.
+    names = fieldnames(MMAOptions)
+    vals = map(n -> n === :tol ? newtol : getfield(o, n), names)
+    return MMAOptions(; NamedTuple{names}(vals)...)
 end
 function NonconvexAugLagLab._set_sub_tol(::Union{MMA87,MMA02}, ::Nothing, tol)
     return MMAOptions(; tol=_mma_tol(tol))

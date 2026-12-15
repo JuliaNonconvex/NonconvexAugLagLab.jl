@@ -836,3 +836,19 @@ end
     @test r.convstate.kkt_residual < 1e-7
     @test r.tol.kkt == 1e-7
 end
+
+@testitem "QuasiNewtonAlg: TRON rejects non-finite trials" begin
+    using NonconvexAugLagLab, Test, LinearAlgebra
+    # The objective is NaN beyond x = 0.5; the first TRON trial can land
+    # outside the finite domain. The solver must reject/shrink instead of
+    # poisoning the trust-region radius with NaNs.
+    m = Model(x -> x[1] >= 0.5 ? NaN : (x[1] - 1.0)^2)
+    addvar!(m, [-5.0], [5.0])
+    r = optimize(
+        m, QuasiNewtonAlg(NewtonTRApprox(); globalization=:tron, max_iter=100), [0.0]
+    )
+    @test all(isfinite, r.minimizer)
+    @test isfinite(r.minimum)
+    @test r.convstate !== nothing
+    @test isfinite(r.convstate.kkt_residual)
+end

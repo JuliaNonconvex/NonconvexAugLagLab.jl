@@ -185,6 +185,30 @@
   - MMA option updates copy the mutable options object with a type-stable
     `tol` replacement instead of dynamic field reconstruction.
 
+- **Follow-up robustness/performance fixes**:
+  - PBM KKT residuals use the current `ρ·w` barrier coefficient in
+    non-adaptive mode (the stale initial `b_ineq` was previously passed);
+    regression test added.
+  - Two-level PSD multiplier staging is cleared when an accepted trial is
+    discarded/replaced by restoration, so `Y`/`Y_snap` cannot commit
+    discarded inner-loop multipliers.
+  - TRON rejects non-finite trial objectives/predictions and non-finite
+    radius ratios by shrinking the trust region instead of poisoning `Δ`
+    with NaN.
+  - Scratch buffers for composite/split-secant curvature are now pooled,
+    so nested/reentrant `apply!`/`update!` calls cannot corrupt active
+    buffers; L-BFGS `solve!`/`apply!`, Steihaug CG, and TRON projected CG
+    reuse workspaces; restoration uses sparse Jacobians where available;
+    SQSDP avoids trajectory storage when `keep_all=false`, caches the
+    matrix-free curvature action between value/gradient calls, and hoists
+    the block domain guard out of the dual-recovery loop.
+  - QuasiNewton results count gradient/Hessian objective evaluations in
+    `fcalls`, track `f_increased`, and report TRON small-step convergence
+    consistently; `delta0` semantics for `:tron` documented.
+  - Removed dead SDP `_sd_logdet`/rrule code and the unused `Y` argument of
+    the logdet term; MMA option updates fall back cleanly when a custom
+    `Tolerance` has a different concrete parameterization.
+
 ## 0.5.1
 
 - Docs: the logo now appears only in the sidebar, not in the page body.

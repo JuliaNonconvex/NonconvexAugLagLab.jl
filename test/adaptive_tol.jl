@@ -109,3 +109,15 @@ end
     @test_throws ArgumentError AugLagOptions(first_sub_tol=0.0)
     @test_throws ArgumentError AugLagOptions(first_sub_tol=-1.0)
 end
+
+@testitem "MMA tolerance extension handles a different Tolerance type" begin
+    using NonconvexAugLagLab, NonconvexMMA, Test
+    const NAL = NonconvexAugLagLab
+    # A user-provided Tolerance with a different concrete parameterization
+    # takes the rebuild fallback instead of throwing from setfield!.
+    o = NonconvexMMA.MMAOptions(; maxiter=9, tol=NAL.Tolerance(; x=1))
+    a = NAL._set_sub_tol(nothing, o, 2e-4)
+    @test a.tol.kkt == 2e-4
+    @test a.maxiter == 9
+    @test o.tol.kkt == 1e-5  # original is not mutated
+end

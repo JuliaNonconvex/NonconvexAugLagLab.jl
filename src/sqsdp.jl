@@ -276,6 +276,24 @@ function _sqsdp_dual_recovery!(
         end
         return rp
     end
+    # Evaluate one semidefinite block at a perturbed point inside a domain
+    # guard: a trial direction can leave a block's domain (e.g. a sqrt or
+    # inverse inside a nonlinear LMI). Returns nothing on failure/non-finite.
+    function _block_at(i, bi, z)
+        v = try
+            _sd_blocks_hook(sd_fs[i], z)[bi]
+        catch
+            return nothing
+        end
+        v === nothing && return nothing
+        M = try
+            Matrix(v)
+        catch
+            return nothing
+        end
+        all(isfinite, M) || return nothing
+        return M
+    end
     function _dp_along(r)
         h = 1e-6 * (1 + norm(x, Inf)) / max(norm(r), 1e-12)
         xp = x .+ h .* r
@@ -283,47 +301,25 @@ function _sqsdp_dual_recovery!(
         out = Vector{Matrix{Float64}}(undef, nb)
         for b in 1:nb
             i, bi = owners[b]
-            # Evaluate the block at the perturbed points inside a domain
-            # guard: a trial direction can leave a block's domain (e.g. a
-            # sqrt or inverse inside a nonlinear LMI). If either side fails
-            # or is non-finite, try a smaller step one-sided; failing that,
-            # use a zero derivative for this block (never poison the dual
-            # recovery with NaNs).
-            function _block_at(z)
-                v = try
-                    _sd_blocks_hook(sd_fs[i], z)[bi]
-                catch
-                    return nothing
-                end
-                v === nothing && return nothing
-                M = try
-                    Matrix(v)
-                catch
-                    return nothing
-                end
-                all(isfinite, M) || return nothing
-                return M
-            end
-            bp = _block_at(xp)
-            bm = _block_at(xm)
+            bp = _block_at(i, bi, xp)
+            bm = _block_at(i, bi, xm)
             S = if bp !== nothing && bm !== nothing
                 (bp .- bm) ./ (2h)
             else
                 # one-sided fallback with a reduced step, then zero
-                M0 = _block_at(x)
+                M0 = _block_at(i, bi, x)
                 h1 = h / 10
-                M1 = _block_at(x .+ h1 .* r)
-                S1 = if M0 !== nothing && M1 !== nothing
+                M1 = _block_at(i, bi, x .+ h1 .* r)
+                if M0 !== nothing && M1 !== nothing
                     (M1 .- M0) ./ h1
                 else
-                    M2 = _block_at(x .- h1 .* r)
+                    M2 = _block_at(i, bi, x .- h1 .* r)
                     if M0 !== nothing && M2 !== nothing
                         (M0 .- M2) ./ h1
                     else
                         zeros(size(Z[b]))
                     end
                 end
-                S1
             end
             out[b] = (S .+ S') ./ 2
         end
@@ -577,8 +573,18 @@ function optimize!(workspace::SQSDPWorkspace)
         gL = copy(gL)
         # Matrix-free curvature action for the QP objective: the sub-solver
         # gets the value and gradient through CustomGradFunction, so no dense
-        # n×n Hessian matrix is materialized per outer iteration.
-        _bapply = d -> _hessmatvec(approx, d)
+        # n×n Hessian matrix is materialized per outer iteration. Cache the
+        # last action because the value and gradient hooks receive the same
+        # iterate consecutively.
+        _bcache_d = fill(NaN, n)
+        _bcache_out = zeros(n)
+        _bapply = d -> begin
+            if !(d == _bcache_d)
+                copyto!(_bcache_d, d)
+                _hessmatvec!(_bcache_out, approx, d)
+            end
+            return _bcache_out
+        end
         # freeze the linearizations at x
         eq_lin = Tuple{Vector{Float64},Any}[]
         for c in eq_fs
@@ -698,7 +704,7 @@ function optimize!(workspace::SQSDPWorkspace)
             Δ = max(Δ / 2, 1e-8)
         end
         v = _sqsdp_violation(model, x)
-        push!(trajectory, (copy(x), obj(x), v))
+        keep_all && push!(trajectory, (copy(x), obj(x), v))
         if accepted
             # complete KKT check at the accepted iterate with the recovered
             # multipliers

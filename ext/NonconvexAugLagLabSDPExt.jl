@@ -47,14 +47,6 @@ function NonconvexAugLagLab._sd_project_psd(M::AbstractMatrix)
     return project_psd((Matrix(M) .+ Matrix(M)') ./ 2)
 end
 
-# Zygote cannot trace through LAPACK (`logdet` -> foreigncall); the analytic
-# rrule d/dP logdet(Symmetric(P)) = inv(P)' feeds the quasi-Newton gradient.
-_sd_logdet(P::AbstractMatrix) = logdet(Symmetric(P))
-function ChainRulesCore.rrule(::typeof(_sd_logdet), P::AbstractMatrix)
-    y = logdet(Symmetric(P))
-    return y, Δ -> (ChainRulesCore.NoTangent(), Δ .* inv(Matrix(Symmetric(P)))')
-end
-
 # ------------------------------------------------------------------
 # Logdet nonlinear-rescaling kernel (smooth, domain-global)
 # ------------------------------------------------------------------
@@ -133,7 +125,7 @@ _projected_term(Y, ρ, B) = begin
     (sum(abs2, Z) - sum(abs2, Y)) / (2ρ)
 end
 
-_logdet_term(Y, ρ, B) = (1 / ρ) * _logdet_barrier_value(B)
+_logdet_term(ρ, B) = (1 / ρ) * _logdet_barrier_value(B)
 
 function NonconvexAugLagLab._sd_terms(model::VecModel, sd_rel, ρ, x, Y, penalty)
     fns = model.sd_constraints.fs
@@ -143,7 +135,7 @@ function NonconvexAugLagLab._sd_terms(model::VecModel, sd_rel, ρ, x, Y, penalty
         k = 1
         for i in sd_rel
             for B in _sd_blocks(fns[i], x)
-                val += use_logdet ? _logdet_term(Y[k], ρ, B) : _projected_term(Y[k], ρ, B)
+                val += use_logdet ? _logdet_term(ρ, B) : _projected_term(Y[k], ρ, B)
                 k += 1
             end
         end

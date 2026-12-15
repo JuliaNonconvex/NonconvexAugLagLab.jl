@@ -2018,7 +2018,7 @@ function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.
         J = try
             y, Jv = NonconvexCore.value_jacobian(f, x)
             vals = kind === :ineq ? _vecval(y) : nothing
-            Jm = Matrix(Jv)
+            Jm = Jv isa AbstractMatrix ? Jv : Matrix(Jv)
             if kind === :ineq && length(vals) == size(Jm, 1)
                 active = vals .> 0
                 Jm = Jm[active, :]
@@ -2027,14 +2027,29 @@ function _restore_feasible(eq_fs, ineq_fs, model, relaxed, submodel0, x, prox=0.
         catch
             nothing
         end
-        if J !== nothing && size(J, 2) == nz && all(isfinite, J)
-            @inbounds for j in 1:nz
-                ss = 0.0
-                for r in axes(J, 1)
-                    v = J[r, j]
-                    ss += v * v
+        jfinite =
+            J !== nothing &&
+            (J isa SparseMatrixCSC ? all(isfinite, nonzeros(J)) : all(isfinite, J))
+        if jfinite && size(J, 2) == nz
+            if J isa SparseMatrixCSC
+                valsJ = nonzeros(J)
+                @inbounds for j in 1:nz
+                    ss = 0.0
+                    for k in nzrange(J, j)
+                        v = valsJ[k]
+                        ss += v * v
+                    end
+                    dcol[j] += ss
                 end
-                dcol[j] += ss
+            else
+                @inbounds for j in 1:nz
+                    ss = 0.0
+                    for r in axes(J, 1)
+                        v = J[r, j]
+                        ss += v * v
+                    end
+                    dcol[j] += ss
+                end
             end
         else
             # finite-difference fallback for this block only
@@ -3230,6 +3245,7 @@ function optimize!(workspace::AugLagWorkspace)
                 # penalty): discard the trial; the restoration phase
                 # (opt-in) recovers a feasibility-improved point anchored
                 # at the last good iterate (x still holds it here).
+                two_level_trial_ok = false
                 ok_r, xr, vr, fr, vraw_r = _run_restore(x)
                 if ok_r
                     x = xr
@@ -3252,6 +3268,7 @@ function optimize!(workspace::AugLagWorkspace)
                 # reverted: keep the previous point and recompute its
                 # objective (fx may have been replaced by a stall-restored
                 # point that is not in the trajectory)
+                two_level_trial_ok = false
                 x = _failed_iterate_fallback(trajectory, x_init)
                 accepted = false
                 vnorm = vprev
@@ -3682,7 +3699,11 @@ function optimize!(workspace::AugLagWorkspace)
                 hard_rho;
                 kept_penalty=use_hard_penalty,
                 penalty=penalty,
-                b_ineq=b_ineq_snap,
+                b_ineq=if pbm_adaptive && penalty in (:pbm, :mixed, :mixed_logdet)
+                    b_ineq_snap
+                else
+                    nothing
+                end,
                 feas_tol=ctol,
             )
         else
@@ -3800,7 +3821,11 @@ function optimize!(workspace::AugLagWorkspace)
             hard_rho;
             kept_penalty=use_hard_penalty,
             penalty=penalty,
-            b_ineq=b_ineq_snap,
+            b_ineq=if pbm_adaptive && penalty in (:pbm, :mixed, :mixed_logdet)
+                b_ineq_snap
+            else
+                nothing
+            end,
             feas_tol=ctol,
         )
     else
@@ -3826,7 +3851,11 @@ function optimize!(workspace::AugLagWorkspace)
             hard_rho;
             kept_penalty=use_hard_penalty,
             penalty=penalty,
-            b_ineq=b_ineq_snap,
+            b_ineq=if pbm_adaptive && penalty in (:pbm, :mixed, :mixed_logdet)
+                b_ineq_snap
+            else
+                nothing
+            end,
             feas_tol=ctol,
         )
     end

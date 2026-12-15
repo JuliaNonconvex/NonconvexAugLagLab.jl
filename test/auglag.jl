@@ -2018,3 +2018,48 @@ end
     NonconvexCore.optimize!(ws2)
     @test ws2.state.w_eq ≈ [3.0]
 end
+
+@testitem "AugLagAlg: PBM KKT residual uses the effective barrier coefficient" begin
+    using NonconvexAugLagLab, NonconvexCore, Test, LinearAlgebra
+    const NAL = NonconvexAugLagLab
+    # At a feasible point just inside the barrier branch, the PBM effective
+    # multiplier uses r = ρw when non-adaptive; passing a stale b_ineq would
+    # give a different residual. Exercise the evaluator directly.
+    m = Model(x -> x[1]^2)
+    addvar!(m, [-5.0], [5.0])
+    add_ineq_constraint!(m, x -> x[1] - 2.0 - 5e-7)
+    vm, x0, _ = NonconvexCore.tovecmodel(m, [2.0])
+    sel = RelaxConstraintSelection(eq=false, sd=false)
+    eq_rel, ineq_rel, sd_rel, _ = NAL._subproblem(vm, sel, nothing)
+    eq_fs = Function[]
+    ineq_fs = [z -> NAL._vecval(vm.ineq_constraints.fs[1](z))]
+    λ = [[0.5]]
+    res = NAL._kkt_residuals(
+        vm,
+        eq_rel,
+        ineq_rel,
+        sd_rel,
+        NonconvexCore.VectorOfFunctions(NonconvexCore.EqConstraint[]),
+        NonconvexCore.VectorOfFunctions(NonconvexCore.IneqConstraint[]),
+        Int[],
+        eq_fs,
+        ineq_fs,
+        [2.0],
+        Any[],
+        λ,
+        nothing,
+        [1.0],
+        1.0,
+        Float64[],
+        [1.0],
+        10.0,
+        1e3;
+        kept_penalty=false,
+        penalty=:pbm,
+        b_ineq=nothing,
+        feas_tol=1e-6,
+    )
+    g = -5e-7
+    μ_expect = 0.5 / (1 - 0.5 * g / 10.0)
+    @test res.comp_scaled ≈ abs(μ_expect * g) atol = 1e-10
+end
