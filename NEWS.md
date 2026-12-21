@@ -1,6 +1,6 @@
 # NEWS
 
-## Unreleased
+## v0.6.0
 
 - **Consistent PHR inequality kernel (correctness)**: the classical
   `λᵀg⁺ + ρ/2‖g⁺‖²` inequality term is replaced everywhere (objective,
